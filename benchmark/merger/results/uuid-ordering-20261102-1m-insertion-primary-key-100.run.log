@@ -1,0 +1,3 @@
+Loaded 1000000 rows in 773.554 ms
+Verified all 9000000 cells after 100 iterations
+Workload fingerprint 6303438540954751916 order=primary-key layout=insertion

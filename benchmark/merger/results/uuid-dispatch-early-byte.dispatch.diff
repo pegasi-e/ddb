@@ -1,0 +1,96 @@
+--- before/src/include/duckdb/execution/index/art/art_operator.hpp
++++ after/src/include/duckdb/execution/index/art/art_operator.hpp
+@@ -13,6 +13,10 @@
+ #include "duckdb/execution/index/art/prefix.hpp"
+ #include "duckdb/execution/index/art/leaf.hpp"
+ #include "duckdb/execution/index/art/base_node.hpp"
++// start Anybase changes
++#include "duckdb/execution/index/art/node48.hpp"
++#include "duckdb/execution/index/art/node256.hpp"
++// end Anybase changes
+ 
+ namespace duckdb {
+ 
+@@ -45,19 +49,27 @@
+ public:
+ 	//! Lookup returns a pointer to the leaf matching the key,
+ 	//! or nullptr, if no such leaf exists.
++	// start Anybase changes
+ 	static unsafe_optional_ptr<const Node> Lookup(ART &art, const Node &node, const ARTKey &key, idx_t depth) {
+ 		reference<const Node> ref(node);
+ 
+ 		while (ref.get().HasMetadata()) {
+-			// Return the leaf.
+-			if (ref.get().IsAnyLeaf() || ref.get().GetGateStatus() == GateStatus::GATE_SET) {
++			// Gates terminate lookup independently of the underlying node type.
++			if (ref.get().GetGateStatus() == GateStatus::GATE_SET) {
+ 				return unsafe_optional_ptr<const Node>(ref.get());
+ 			}
+ 
+-			// Traverse the prefix.
+-			if (ref.get().GetType() == NType::PREFIX) {
++			const auto type = ref.get().GetType();
++			unsafe_optional_ptr<Node> child;
++			switch (type) {
++			case NType::LEAF:
++			case NType::LEAF_INLINED:
++			case NType::NODE_7_LEAF:
++			case NType::NODE_15_LEAF:
++			case NType::NODE_256_LEAF:
++				return unsafe_optional_ptr<const Node>(ref.get());
++			case NType::PREFIX: {
+ 				Prefix prefix(art, ref.get());
+-				// start Anybase changes
+ 				const idx_t count = prefix.data[art.PrefixCount()];
+ 				if (count) {
+ 					if (depth >= key.len || count > key.len - depth ||
+@@ -66,14 +78,36 @@
+ 					}
+ 				}
+ 				depth += count;
+-				// end Anybase changes
+ 				ref = *prefix.ptr;
+ 				continue;
+ 			}
+-
+-			// Get the child node.
+-			D_ASSERT(depth < key.len);
+-			auto child = ref.get().GetChild(art, key[depth]);
++			case NType::NODE_4: {
++				D_ASSERT(depth < key.len);
++				const auto byte = key[depth];
++				child = Node4::GetChild(Node::Ref<Node4>(art, ref.get(), NType::NODE_4), byte);
++				break;
++			}
++			case NType::NODE_16: {
++				D_ASSERT(depth < key.len);
++				const auto byte = key[depth];
++				child = Node16::GetChild(Node::Ref<Node16>(art, ref.get(), NType::NODE_16), byte);
++				break;
++			}
++			case NType::NODE_48: {
++				D_ASSERT(depth < key.len);
++				const auto byte = key[depth];
++				child = Node48::GetChild(Node::Ref<Node48>(art, ref.get(), NType::NODE_48), byte);
++				break;
++			}
++			case NType::NODE_256: {
++				D_ASSERT(depth < key.len);
++				const auto byte = key[depth];
++				child = Node256::GetChild(Node::Ref<Node256>(art, ref.get(), NType::NODE_256), byte);
++				break;
++			}
++			default:
++				throw InternalException("Invalid node type for GetChildInternal: %d.", type);
++			}
+ 
+ 			// No child at the key byte, return nullptr.
+ 			if (!child) {
+@@ -88,6 +122,7 @@
+ 
+ 		return nullptr;
+ 	}
++	// end Anybase changes
+ 
+ 	//! LookupInLeaf returns true if the rowid is in the leaf:
+ 	//! 1) If the leaf is an inlined leaf, check if the rowid matches.

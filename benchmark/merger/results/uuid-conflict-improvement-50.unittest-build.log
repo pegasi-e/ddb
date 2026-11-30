@@ -1,0 +1,271 @@
+[  3%] Built target duckdb_optimizer_compressed_materialization
+[  9%] Built target duckdb_zstd
+[  9%] Built target duckdb_optimizer
+[  9%] Building CXX object test/persistence/CMakeFiles/test_persistence.dir/ub_test_persistence.cpp.o
+[  9%] Built target duckdb_optimizer_pullup
+[  9%] Built target duckdb_optimizer_matcher
+[  9%] Built target duckdb_optimizer_join_order
+[  9%] Built target duckdb_optimizer_pushdown
+[  9%] Built target duckdb_optimizer_statistics_expr
+[ 10%] Built target duckdb_optimizer_rules
+[ 10%] Built target duckdb_planner
+[ 10%] Built target duckdb_optimizer_statistics_op
+[ 10%] Built target duckdb_planner_expression
+[ 12%] Built target duckdb_bind_expression
+[ 12%] Built target duckdb_bind_statement
+[ 12%] Built target duckdb_bind_query_node
+[ 12%] Built target duckdb_bind_tableref
+[ 12%] Built target duckdb_expression_binders
+[ 13%] Built target duckdb_planner_filter
+[ 13%] Built target duckdb_parser
+[ 13%] Built target duckdb_planner_operator
+[ 13%] Built target duckdb_planner_subquery
+[ 13%] Built target duckdb_constraints
+[ 13%] Built target duckdb_parsed_data
+[ 13%] Built target duckdb_expression
+[ 13%] Built target duckdb_query_node
+[ 13%] Built target duckdb_statement
+[ 14%] Built target duckdb_parser_tableref
+[ 14%] Built target duckdb_transformer_constraint
+[ 14%] Built target duckdb_transformer_expression
+[ 15%] Built target duckdb_transformer_helpers
+[ 15%] Built target duckdb_transformer_statement
+[ 15%] Built target duckdb_transformer_tableref
+[ 15%] Built target duckdb_function
+[ 17%] Built target duckdb_func_aggr
+[ 17%] Built target duckdb_aggr_distr
+[ 17%] Built target duckdb_func_cast
+[ 17%] Built target duckdb_union_cast
+[ 17%] Built target duckdb_func_pragma
+[ 17%] Built target duckdb_variant_cast
+[ 17%] Built target duckdb_func_scalar
+[ 17%] Built target duckdb_func_compressed_materialization
+[ 17%] Built target duckdb_func_date
+[ 17%] Built target duckdb_func_generic_main
+[ 18%] Built target duckdb_function_map
+[ 18%] Built target duckdb_func_list_nested
+[ 18%] Built target duckdb_func_ops_main
+[ 18%] Built target duckdb_func_string_main
+[ 19%] Built target duckdb_func_seq
+[ 19%] Built target duckdb_func_string_regexp
+[ 19%] Built target duckdb_func_variant_main
+[ 19%] Built target duckdb_func_struct_main
+[ 19%] Built target duckdb_func_system
+[ 20%] Built target duckdb_func_geometry
+[ 21%] Built target duckdb_func_table
+[ 21%] Built target duckdb_table_func_system
+[ 21%] Built target duckdb_arrow_conversion
+[ 21%] Built target duckdb_func_table_version
+[ 21%] Built target duckdb_func_window
+[ 21%] Built target duckdb_function_variant
+[ 21%] Built target duckdb_catalog
+[ 23%] Built target duckdb_catalog_entries
+[ 23%] Built target duckdb_catalog_entries_dependency
+[ 23%] Built target duckdb_catalog_default_entries
+[ 23%] Built target duckdb_common
+[ 24%] Built target duckdb_adbc
+[ 24%] Built target duckdb_adbc_nanoarrow
+[ 24%] Built target duckdb_common_allocator
+[ 24%] Built target duckdb_common_arrow
+[ 25%] Built target duckdb_common_arrow_appender
+[ 25%] Built target duckdb_common_exception
+[ 25%] Built target duckdb_common_crypto
+[ 25%] Built target duckdb_common_enums
+[ 25%] Built target duckdb_progress_bar
+[ 25%] Built target duckdb_common_operators
+[ 26%] Built target duckdb_common_multi_file
+[ 26%] Built target duckdb_row_operations
+[ 26%] Built target duckdb_common_tree_renderer
+[ 26%] Built target duckdb_common_serializer
+[ 28%] Built target duckdb_sort
+[ 28%] Built target duckdb_common_types
+[ 28%] Built target duckdb_common_types_column
+[ 28%] Built target duckdb_value_operations
+[ 29%] Built target duckdb_common_variant
+[ 29%] Built target duckdb_common_types_row
+[ 29%] Built target duckdb_logging
+[ 29%] Built target duckdb_execution
+[ 31%] Built target duckdb_vector_operations
+[ 31%] Built target duckdb_expression_executor
+[ 31%] Built target duckdb_nested_loop_join
+[ 31%] Built target duckdb_operator_aggregate
+[ 31%] Built target duckdb_csv_buffer_manager
+[ 31%] Built target duckdb_csv_encode
+[ 32%] Built target duckdb_csv_scanner
+[ 32%] Built target duckdb_csv_state_machine
+[ 32%] Built target duckdb_csv_sniffer
+[ 32%] Built target duckdb_operator_csv_table_function
+[ 32%] Built target duckdb_csv_util
+[ 34%] Built target duckdb_operator_filter
+[ 34%] Built target duckdb_operator_helper
+[ 34%] Built target duckdb_operator_join
+[ 34%] Built target duckdb_operator_order
+[ 34%] Built target duckdb_operator_persistent
+[ 34%] Built target duckdb_operator_scan
+[ 35%] Built target duckdb_operator_projection
+[ 35%] Built target duckdb_operator_schema
+[ 35%] Built target duckdb_operator_set
+[ 35%] Built target duckdb_physical_plan
+[ 36%] Built target duckdb_execution_index
+[ 36%] Built target duckdb_sample
+[ 36%] Built target duckdb_execution_index_art
+[ 36%] Built target duckdb_main
+[ 36%] Built target duckdb_main_capi_cast
+[ 36%] Built target duckdb_main_capi
+[ 37%] Built target duckdb_main_extension
+[ 37%] Built target duckdb_main_relation
+[ 37%] Built target duckdb_common_http
+[ 39%] Built target duckdb_main_secret
+[ 39%] Built target duckdb_main_settings
+[ 40%] Built target duckdb_main_buffered_data
+[ 40%] Built target duckdb_main_chunk_scan_state
+[ 40%] Built target duckdb_storage
+[ 40%] Built target duckdb_parallel
+[ 40%] Built target duckdb_storage_buffer
+[ 41%] Built target duckdb_storage_checkpoint
+[ 41%] Built target duckdb_storage_compression
+[ 41%] Built target duckdb_storage_compression_chimp
+[ 41%] Built target duckdb_storage_compression_alp
+[ 42%] Built target duckdb_storage_compression_roaring
+[ 42%] Built target duckdb_storage_compression_dictionary
+[ 42%] Built target duckdb_storage_compression_dict_fsst
+[ 42%] Built target duckdb_storage_metadata
+[ 42%] Built target duckdb_storage_serialization
+[ 42%] Built target duckdb_storage_statistics
+[ 42%] Built target duckdb_storage_table
+[ 43%] Built target duckdb_storage_table_variant
+[ 43%] Built target duckdb_transaction
+[ 45%] Built target duckdb_fastpforlib
+[ 47%] Built target duckdb_verification
+[ 47%] Built target duckdb_fmt
+[ 47%] Built target duckdb_fsst
+[ 48%] Built target duckdb_hyperloglog
+[ 50%] Built target duckdb_miniz
+[ 52%] Built target duckdb_pg_query
+[ 57%] Built target duckdb_mbedtls
+[ 57%] Built target duckdb_skiplistlib
+[ 58%] Built target duckdb_utf8proc
+[ 58%] Built target duckdb_yyjson
+[ 64%] Built target duckdb_re2
+[ 64%] Built target duckdb_core_functions_algebraic
+[ 64%] Built target duckdb_core_functions_distributive
+[ 64%] Built target duckdb_core_functions_holistic
+[ 64%] Built target duckdb_core_functions_nested
+[ 64%] Built target duckdb_core_functions_regression
+[ 64%] Built target duckdb_core_functions_array
+[ 65%] Built target duckdb_core_functions_bit
+[ 65%] Built target duckdb_core_functions_blob
+[ 65%] Built target duckdb_core_functions_date
+[ 65%] Built target duckdb_core_functions_debug
+[ 67%] Built target duckdb_core_functions_enum
+[ 67%] Built target duckdb_core_functions_generic
+[ 67%] Built target duckdb_core_functions_list
+[ 68%] Built target duckdb_core_functions_map
+[ 68%] Built target duckdb_core_functions_math
+[ 68%] Built target duckdb_core_functions_operators
+[ 69%] Built target duckdb_core_functions_string
+[ 69%] Built target duckdb_core_functions_random
+[ 69%] Built target duckdb_core_functions_struct
+[ 69%] Built target duckdb_core_functions_union
+[ 69%] Built target duckdb_parquet_decoders
+[ 70%] Built target duckdb_parquet_readers
+[ 70%] Built target duckdb_parquet_writers
+[ 70%] Built target duckdb_parquet_reader_variant
+[ 70%] Built target duckdb_parquet_writer_variant
+[ 70%] Built target duckdb_generated_extension_loader
+[ 70%] Building CXX object test/api/adbc/CMakeFiles/test_sql_adbc.dir/ub_test_sql_adbc.cpp.o
+[ 70%] Building CXX object test/api/capi/CMakeFiles/test_sql_capi.dir/ub_test_sql_capi.cpp.o
+[ 70%] Building CXX object test/api/CMakeFiles/test_api.dir/test_api.cpp.o
+[ 70%] Built target test_persistence
+[ 70%] Building CXX object test/api/udf_function/CMakeFiles/test_api_udf_function.dir/ub_test_api_udf_function.cpp.o
+[ 70%] Building CXX object test/api/CMakeFiles/test_api.dir/test_config.cpp.o
+[ 70%] Building CXX object test/api/CMakeFiles/test_api.dir/test_custom_allocator.cpp.o
+[ 70%] Built target test_sql_adbc
+[ 70%] Building CXX object test/appender/CMakeFiles/test_appender.dir/ub_test_appender.cpp.o
+[ 70%] Built target test_api_udf_function
+[ 71%] Building CXX object test/arrow/CMakeFiles/test_arrow_roundtrip.dir/ub_test_arrow_roundtrip.cpp.o
+[ 73%] Building CXX object test/api/CMakeFiles/test_api.dir/test_extension_setting_autoload.cpp.o
+[ 73%] Building CXX object test/api/CMakeFiles/test_api.dir/test_instance_cache.cpp.o
+[ 73%] Built target test_appender
+[ 73%] Building CXX object test/catalog/CMakeFiles/test_catalog.dir/ub_test_catalog.cpp.o
+[ 73%] Built target test_arrow_roundtrip
+[ 73%] Building CXX object test/api/CMakeFiles/test_api.dir/test_storage_extension_alias.cpp.o
+[ 73%] Built target test_sql_capi
+[ 73%] Building CXX object test/common/CMakeFiles/test_common.dir/ub_test_common.cpp.o
+[ 73%] Built target test_catalog
+[ 73%] Building CXX object test/logging/CMakeFiles/test_logging.dir/ub_test_logging.cpp.o
+[ 73%] Building CXX object test/api/CMakeFiles/test_api.dir/test_results.cpp.o
+[ 73%] Building CXX object test/api/CMakeFiles/test_api.dir/test_reset.cpp.o
+[ 73%] Building CXX object test/memoryleak/CMakeFiles/test_memory_leak.dir/ub_test_memory_leak.cpp.o
+[ 73%] Built target test_logging
+[ 73%] Building CXX object test/parallel_csv/CMakeFiles/test_parallel_csv.dir/ub_test_parallel_csv.cpp.o
+[ 74%] Building CXX object test/api/CMakeFiles/test_api.dir/test_get_table_names.cpp.o
+[ 74%] Built target test_memory_leak
+[ 75%] Building CXX object test/secrets/CMakeFiles/test_secrets.dir/ub_test_secrets.cpp.o
+[ 75%] Built target test_parallel_csv
+[ 76%] Building CXX object test/optimizer/CMakeFiles/test_optimizer.dir/ub_test_optimizer.cpp.o
+[ 76%] Building CXX object test/api/CMakeFiles/test_api.dir/test_prepared_api.cpp.o
+[ 76%] Built target test_common
+[ 76%] Building CXX object test/serialize/CMakeFiles/test_serialization.dir/ub_test_serialization.cpp.o
+[ 76%] Built target test_optimizer
+[ 78%] Building CXX object test/sql/filter/CMakeFiles/test_filter.dir/ub_test_filter.cpp.o
+[ 78%] Built target test_secrets
+[ 78%] Building CXX object test/sql/function/table/CMakeFiles/test_table_function.dir/ub_test_table_function.cpp.o
+[ 78%] Building CXX object test/api/CMakeFiles/test_api.dir/test_table_info.cpp.o
+[ 78%] Built target test_serialization
+[ 78%] Building CXX object test/sql/index/CMakeFiles/test_index.dir/ub_test_index.cpp.o
+[ 78%] Built target test_filter
+[ 78%] Building CXX object test/sql/parallelism/interquery/CMakeFiles/test_sql_interquery_parallelism.dir/ub_test_sql_interquery_parallelism.cpp.o
+[ 78%] Built target test_table_function
+[ 78%] Building CXX object test/sql/pivot/CMakeFiles/test_pivot.dir/ub_test_pivot.cpp.o
+[ 78%] Building CXX object test/api/CMakeFiles/test_api.dir/test_appender_api.cpp.o
+[ 78%] Built target test_index
+[ 79%] Building CXX object test/sql/storage/CMakeFiles/test_sql_storage.dir/ub_test_sql_storage.cpp.o
+[ 79%] Built target test_sql_interquery_parallelism
+[ 79%] Building CXX object test/sql/storage/catalog/CMakeFiles/test_sql_storage_catalog.dir/ub_test_sql_storage_catalog.cpp.o
+[ 79%] Built target test_pivot
+[ 79%] Building CXX object test/ossfuzz/CMakeFiles/test_ossfuzz.dir/ub_test_ossfuzz.cpp.o
+[ 79%] Building CXX object test/api/CMakeFiles/test_api.dir/test_lifecycle_hooks.cpp.o
+[ 79%] Built target test_sql_storage_catalog
+[ 79%] Building CXX object test/mbedtls/CMakeFiles/test_mbedtls.dir/ub_test_mbedtls.cpp.o
+[ 79%] Built target test_ossfuzz
+[ 79%] Building CXX object test/encryption/CMakeFiles/test_encryption.dir/ub_test_encryption.cpp.o
+[ 79%] Built target test_sql_storage
+[ 79%] Building CXX object test/extension/CMakeFiles/test_extensions.dir/ub_test_extensions.cpp.o
+[ 80%] Building CXX object test/api/CMakeFiles/test_api.dir/test_pending_query.cpp.o
+[ 80%] Built target test_mbedtls
+[ 80%] Building CXX object test/helpers/CMakeFiles/test_helpers.dir/test_helpers.cpp.o
+[ 80%] Built target test_encryption
+[ 80%] Building CXX object test/sqlite/CMakeFiles/test_sqlite.dir/ub_test_sqlite.cpp.o
+[ 80%] Built target test_extensions
+[ 80%] Building CXX object test/helpers/CMakeFiles/test_helpers.dir/capi_tester.cpp.o
+[ 80%] Building CXX object test/api/CMakeFiles/test_api.dir/test_plan_serialization.cpp.o
+[ 80%] Building CXX object test/helpers/CMakeFiles/test_helpers.dir/pid.cpp.o
+[ 80%] Building CXX object test/helpers/CMakeFiles/test_helpers.dir/test_config.cpp.o
+[ 80%] Built target duckdb_static
+[ 80%] Building CXX object test/api/CMakeFiles/test_api.dir/test_relation_api.cpp.o
+[ 80%] Built target core_functions_extension
+[ 93%] Built target parquet_extension
+[ 93%] Building CXX object test/api/CMakeFiles/test_api.dir/test_query_profiler.cpp.o
+[ 95%] Linking CXX static library libtest_helpers.a
+[ 95%] Built target test_helpers
+[ 95%] Building CXX object test/api/CMakeFiles/test_api.dir/test_dbdir.cpp.o
+[ 95%] Built target test_sqlite
+[ 96%] Building CXX object test/api/CMakeFiles/test_api.dir/test_pending_with_parameters.cpp.o
+[ 96%] Building CXX object test/api/CMakeFiles/test_api.dir/test_progress_bar.cpp.o
+[ 96%] Building CXX object test/api/CMakeFiles/test_api.dir/test_uuid.cpp.o
+[ 96%] Building CXX object test/api/CMakeFiles/test_api.dir/test_insertion_order_preserving_map.cpp.o
+[ 96%] Building CXX object test/api/CMakeFiles/test_api.dir/test_bignum.cpp.o
+[ 97%] Building CXX object test/api/CMakeFiles/test_api.dir/test_threads.cpp.o
+[ 97%] Building CXX object test/api/CMakeFiles/test_api.dir/test_windows_header_compatibility.cpp.o
+[ 97%] Building CXX object test/api/CMakeFiles/test_api.dir/test_windows_unicode_path.cpp.o
+[ 97%] Building CXX object test/api/CMakeFiles/test_api.dir/test_object_cache.cpp.o
+[ 97%] Building CXX object test/api/CMakeFiles/test_api.dir/test_partial_executor.cpp.o
+[ 98%] Building CXX object test/api/CMakeFiles/test_api.dir/test_buffer_pool_eviction.cpp.o
+[ 98%] Building CXX object test/api/CMakeFiles/test_api.dir/test_block_allocator_tls.cpp.o
+[ 98%] Building CXX object test/api/CMakeFiles/test_api.dir/test_data_table_scan_without_row_groups.cpp.o
+[ 98%] Building CXX object test/api/CMakeFiles/test_api.dir/test_read_only.cpp.o
+[ 98%] Built target test_api
+[ 98%] Building CXX object test/CMakeFiles/unittest.dir/unittest.cpp.o
+[100%] Linking CXX executable unittest
+[100%] Built target unittest

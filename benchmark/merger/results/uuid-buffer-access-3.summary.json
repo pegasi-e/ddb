@@ -1,0 +1,168 @@
+{
+  "scope": "Three complete scalar/uncached large-Merger ART verifications; Get calls only; per-allocator direct-mapped simulations reset every verification.",
+  "sizes": [
+    1,
+    4,
+    8,
+    16,
+    64,
+    128,
+    256
+  ],
+  "allocators": [
+    {
+      "allocator": "prefix",
+      "accesses": 1875872,
+      "accesses_per_verification": 625290.6666666666,
+      "max_distinct_buffers_per_verification": 231,
+      "dirty_accesses": 0,
+      "simulated_hit_percent": {
+        "1": 0.42812089524231933,
+        "4": 1.7260239504614387,
+        "8": 3.480941130311663,
+        "16": 6.952819808601014,
+        "64": 27.787077156650348,
+        "128": 55.561999965882535,
+        "256": 99.96305718087375
+      }
+    },
+    {
+      "allocator": "leaf",
+      "accesses": 0,
+      "accesses_per_verification": 0.0,
+      "max_distinct_buffers_per_verification": 0,
+      "dirty_accesses": 0,
+      "simulated_hit_percent": {
+        "1": 0,
+        "4": 0,
+        "8": 0,
+        "16": 0,
+        "64": 0,
+        "128": 0,
+        "256": 0
+      }
+    },
+    {
+      "allocator": "node4",
+      "accesses": 260612,
+      "accesses_per_verification": 86870.66666666667,
+      "max_distinct_buffers_per_verification": 26,
+      "dirty_accesses": 260612,
+      "simulated_hit_percent": {
+        "1": 3.781483584792719,
+        "4": 15.462449925559836,
+        "8": 30.80825134682977,
+        "16": 61.60997958651175,
+        "64": 99.9700704495572,
+        "128": 99.9700704495572,
+        "256": 99.9700704495572
+      }
+    },
+    {
+      "allocator": "node16",
+      "accesses": 86,
+      "accesses_per_verification": 28.666666666666668,
+      "max_distinct_buffers_per_verification": 4,
+      "dirty_accesses": 86,
+      "simulated_hit_percent": {
+        "1": 36.04651162790697,
+        "4": 86.04651162790698,
+        "8": 86.04651162790698,
+        "16": 86.04651162790698,
+        "64": 86.04651162790698,
+        "128": 86.04651162790698,
+        "256": 86.04651162790698
+      }
+    },
+    {
+      "allocator": "node48",
+      "accesses": 1844989,
+      "accesses_per_verification": 614996.3333333334,
+      "max_distinct_buffers_per_verification": 162,
+      "dirty_accesses": 1844989,
+      "simulated_hit_percent": {
+        "1": 0.6295972496312986,
+        "4": 2.482941632714341,
+        "8": 4.981222110267324,
+        "16": 9.976699048070206,
+        "64": 39.904248751618574,
+        "128": 79.85749508533655,
+        "256": 99.97365837953505
+      }
+    },
+    {
+      "allocator": "node256",
+      "accesses": 3779951,
+      "accesses_per_verification": 1259983.6666666667,
+      "max_distinct_buffers_per_verification": 8,
+      "dirty_accesses": 3779951,
+      "simulated_hit_percent": {
+        "1": 48.386315060697875,
+        "4": 99.10752811345967,
+        "8": 99.99936507113452,
+        "16": 99.99936507113452,
+        "64": 99.99936507113452,
+        "128": 99.99936507113452,
+        "256": 99.99936507113452
+      }
+    },
+    {
+      "allocator": "node7_leaf",
+      "accesses": 0,
+      "accesses_per_verification": 0.0,
+      "max_distinct_buffers_per_verification": 0,
+      "dirty_accesses": 0,
+      "simulated_hit_percent": {
+        "1": 0,
+        "4": 0,
+        "8": 0,
+        "16": 0,
+        "64": 0,
+        "128": 0,
+        "256": 0
+      }
+    },
+    {
+      "allocator": "node15_leaf",
+      "accesses": 0,
+      "accesses_per_verification": 0.0,
+      "max_distinct_buffers_per_verification": 0,
+      "dirty_accesses": 0,
+      "simulated_hit_percent": {
+        "1": 0,
+        "4": 0,
+        "8": 0,
+        "16": 0,
+        "64": 0,
+        "128": 0,
+        "256": 0
+      }
+    },
+    {
+      "allocator": "node256_leaf",
+      "accesses": 0,
+      "accesses_per_verification": 0.0,
+      "max_distinct_buffers_per_verification": 0,
+      "dirty_accesses": 0,
+      "simulated_hit_percent": {
+        "1": 0,
+        "4": 0,
+        "8": 0,
+        "16": 0,
+        "64": 0,
+        "128": 0,
+        "256": 0
+      }
+    }
+  ],
+  "total_accesses": 7761510,
+  "weighted_hit_percent": {
+    "1": 23.945237460236473,
+    "4": 49.79411222816179,
+    "8": 51.76173193102888,
+    "16": 54.822566742811645,
+    "64": 68.26009371887687,
+    "128": 84.47027704660562,
+    "256": 99.98334087052648
+  }
+}

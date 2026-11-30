@@ -1,0 +1,277 @@
+--- a/src/storage/table/column_data.cpp
++++ b/src/storage/table/column_data.cpp
+@@ -19,6 +19,9 @@
+ #include "duckdb/common/serializer/serializer.hpp"
+ #include "duckdb/function/variant/variant_shredding.hpp"
+ #include "duckdb/storage/table/geo_column_data.hpp"
++// start Anybase changes
++#include "duckdb/storage/table/merger_fetch_state.hpp"
++// end Anybase changes
+ 
+ namespace duckdb {
+ 
+@@ -288,6 +291,21 @@
+                                 Vector &update_vector, row_t *row_ids, idx_t update_count, Vector &base_vector,
+                                 idx_t row_group_start) {
+ 	lock_guard<mutex> update_guard(update_lock);
++	// start Anybase changes
++	// Original storage validity is sufficient only while this vector has no validity overlay.
++	// Hold update_lock through the check so another update cannot invalidate that conclusion.
++	auto merger_scope = MergerFetchScope::Current();
++	if (merger_scope && &merger_scope->table == &data_table && data_type == ColumnDataType::MAIN_TABLE &&
++	    type.InternalType() == PhysicalType::BIT && update_count > 0 &&
++	    update_vector.GetVectorType() == VectorType::FLAT_VECTOR &&
++	    FlatVector::Validity(update_vector).AllValid() && FlatVector::Validity(base_vector).AllValid()) {
++		auto vector_index = (UnsafeNumericCast<idx_t>(row_ids[0]) - row_group_start) / STANDARD_VECTOR_SIZE;
++		if (!updates || !updates->HasUpdates(vector_index)) {
++			if (auto profile = ActiveMergerProfile()) profile->validity_update_skips++;
++			return;
++		}
++	}
++	// end Anybase changes
+ 	if (!updates) {
+ 		updates = make_uniq<UpdateSegment>(*this);
+ 	}
+@@ -618,7 +636,20 @@
+ 	state.current = segment;
+ 	state.offset_in_column = offset;
+ 	cached_segment = std::move(owner);
+-	auto fetch_count = ScanVector(state, base_vector, STANDARD_VECTOR_SIZE, ScanVectorType::SCAN_FLAT_VECTOR);
++	// Numeric uncompressed storage can expose its pinned bytes directly. UpdateSegment only reads
++	// base values at the selected positions; avoid copying the entire vector into the scratch buffer.
++	// Keep cross-segment and compressed scans on the existing materializing path.
++	auto &current = segment->GetNode();
++	auto vector_count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, count - offset);
++	bool reference_base = TypeIsNumeric(type.InternalType()) &&
++	                      current.GetCompressionFunction().type == CompressionType::COMPRESSION_UNCOMPRESSED &&
++	                      offset + vector_count <= segment->GetRowStart() + current.count &&
++	                      (!state.scan_options || !state.scan_options->force_fetch_row);
++	auto scan_type = reference_base ? ScanVectorType::SCAN_ENTIRE_VECTOR : ScanVectorType::SCAN_FLAT_VECTOR;
++	auto fetch_count = ScanVector(state, base_vector, STANDARD_VECTOR_SIZE, scan_type);
++	if (reference_base) {
++		if (auto profile = ActiveMergerProfile()) profile->base_reference_fetches++;
++	}
+ 	base_vector.Flatten(fetch_count);
+ 	// Crossing segments uses the original scanner; start afresh on the next fetch.
+ 	if (state.current.get() != segment.get()) {
+--- a/src/storage/table/row_group_collection.cpp
++++ b/src/storage/table/row_group_collection.cpp
+@@ -852,7 +852,8 @@
+ 		auto l = stats.GetLock();
+ 		for (idx_t i = 0; i < column_ids.size(); i++) {
+ 			auto column_id = column_ids[i];
+-			stats.MergeStats(*l, column_id.index, *current_row_group.GetStatistics(column_id.index));
++			// Merge under the existing table/column lock order without allocating a statistics snapshot.
++			current_row_group.MergeIntoStatistics(column_id.index, stats.GetStats(*l, column_id.index).Statistics());
+ 		}
+ 	} while (pos < updates.size());
+ }
+--- a/src/storage/data_table.cpp
++++ b/src/storage/data_table.cpp
+@@ -2064,16 +2064,18 @@
+ struct MergerUpdateState {
+ 	unique_ptr<TableUpdateState> table_state;
+ 	DataChunk update_chunk;
++	DataChunk materialized_row_ids;
+ };
+ 
+ template <bool GLOBAL>
+ static idx_t PerformOnConflictAction(ClientContext &context, DataChunk &chunk, TableCatalogEntry &table,
+ 									 Vector &row_ids, const vector<PhysicalIndex>& set_columns,
+ 									 const vector<unique_ptr<BoundConstraint>> &bound_constraints,
+-									 const vector<LogicalType> &set_types, MergerUpdateState &state) {
++									 const vector<LogicalType> &set_types, MergerUpdateState &state,
++									 bool prepared_updates = false) {
+ 	MergerProfileScope action_timer(MergerProfilePhase::ACTION);
+ 	auto &update_chunk = state.update_chunk;
+-	{
++	if (!prepared_updates) {
+ 		MergerProfileScope timer(MergerProfilePhase::UPDATE_CHUNK);
+ 		CreateUpdateChunk(context, chunk, table, set_columns, row_ids, update_chunk, set_types);
+ 	}
+@@ -2206,6 +2208,10 @@
+ 	DataChunk data_chunk;
+ 	data_chunk.InitializeEmpty(conflict_chunk.GetTypes());
+ 	idx_t updated_tuples = 0;
++	bool materialize_numeric = GLOBAL;
++	for (auto &type : set_types) {
++		materialize_numeric = materialize_numeric && TypeIsNumeric(type.InternalType());
++	}
+ 	auto grouped_updates = GroupUpdatesByRowGroup(conflict_chunk, row_ids, row_groups);
+ 	auto row_id_data = FlatVector::GetData<row_t>(row_ids);
+ 
+@@ -2229,6 +2235,32 @@
+ 				profile->group_sort_fast_paths++;
+ 			}
+ 			sort_timer.Finish();
++			if (materialize_numeric) {
++				MergerProfileScope materialize_timer(MergerProfilePhase::MATERIALIZE_UPDATES);
++				if (state.materialized_row_ids.ColumnCount() == 0) {
++					state.update_chunk.Initialize(Allocator::DefaultAllocator(), set_types);
++					state.materialized_row_ids.Initialize(Allocator::DefaultAllocator(), {LogicalType::ROW_TYPE});
++					if (auto profile = ActiveMergerProfile()) profile->payload_buffer_allocations++;
++				} else {
++					state.update_chunk.Reset();
++					state.materialized_row_ids.Reset();
++					if (auto profile = ActiveMergerProfile()) profile->payload_buffer_reuses++;
++				}
++				// Gather only SET columns into owned buffers. Both values and validity are refreshed
++				// for every group; storage consumes them before the next group resets the caches.
++				for (idx_t i = 0; i < set_columns.size(); i++) {
++					VectorOperations::Copy(conflict_chunk.data[set_columns[i].index], state.update_chunk.data[i],
++					                       group.sel, group.count, 0, 0);
++				}
++				state.update_chunk.SetCardinality(group.count);
++				VectorOperations::Copy(row_ids, state.materialized_row_ids.data[0], group.sel, group.count, 0, 0);
++				state.materialized_row_ids.SetCardinality(group.count);
++				materialize_timer.Finish();
++				updated_tuples += PerformOnConflictAction<GLOBAL>(context, conflict_chunk, table,
++				                                                state.materialized_row_ids.data[0], set_columns,
++				                                                bound_constraints, set_types, state, true);
++				continue;
++			}
+ 			data_chunk.Reference(conflict_chunk);
+ 			data_chunk.Slice(group.sel, group.count);
+ 
+--- a/src/include/duckdb/common/merger_profile.hpp
++++ b/src/include/duckdb/common/merger_profile.hpp
+@@ -34,6 +34,7 @@
+  X(ORDERED, "ordered_update_dispatch") \
+  X(ACTION, "perform_conflict_update") \
+  X(UPDATE_CHUNK, "create_update_chunk") \
++ X(MATERIALIZE_UPDATES, "materialize_numeric_updates") \
+  X(UPDATE_INIT, "initialize_update_state") \
+  X(TABLE_UPDATE, "data_table_update") \
+  X(UPDATE_CONSTRAINTS, "verify_update_constraints") \
+@@ -92,6 +93,9 @@
+ 	uint64_t update_state_creations = 0, group_range_resolutions = 0;
+ 	uint64_t fetch_buffer_allocations = 0, fetch_buffer_reuses = 0;
+ 	uint64_t fetch_scan_resumes = 0, fetch_scan_resets = 0;
++	uint64_t validity_update_skips = 0;
++	uint64_t base_reference_fetches = 0;
++	uint64_t payload_buffer_allocations = 0, payload_buffer_reuses = 0;
+ };
+ 
+ class MergerProfileScope {
+@@ -182,7 +186,8 @@
+ 		             "\"rebuilt_base_bytes\":%llu,\"captured_undo_bytes\":%llu},"
+ 		             "\"merger_counters\":{\"update_state_creations\":%llu,\"group_range_resolutions\":%llu,"
+ 		             "\"fetch_buffer_allocations\":%llu,\"fetch_buffer_reuses\":%llu,"
+-		             "\"fetch_scan_resumes\":%llu,\"fetch_scan_resets\":%llu}}\n",
++		             "\"fetch_scan_resumes\":%llu,\"fetch_scan_resets\":%llu,\"validity_update_skips\":%llu,"
++		             "\"base_reference_fetches\":%llu,\"payload_buffer_allocations\":%llu,\"payload_buffer_reuses\":%llu}}\n",
+ 		             static_cast<unsigned long long>(data.initial_base_nodes),
+ 		             static_cast<unsigned long long>(data.merged_base_nodes),
+ 		             static_cast<unsigned long long>(data.dense_base_nodes),
+@@ -204,7 +209,11 @@
+ 		             static_cast<unsigned long long>(data.fetch_buffer_allocations),
+ 		             static_cast<unsigned long long>(data.fetch_buffer_reuses),
+ 		             static_cast<unsigned long long>(data.fetch_scan_resumes),
+-		             static_cast<unsigned long long>(data.fetch_scan_resets));
++		             static_cast<unsigned long long>(data.fetch_scan_resets),
++		             static_cast<unsigned long long>(data.validity_update_skips),
++		             static_cast<unsigned long long>(data.base_reference_fetches),
++		             static_cast<unsigned long long>(data.payload_buffer_allocations),
++		             static_cast<unsigned long long>(data.payload_buffer_reuses));
+ 	}
+ private:
+ 	bool enabled;
+--- a/test/appender/test_merger.cpp
++++ b/test/appender/test_merger.cpp
+@@ -1048,4 +1048,96 @@
+ 	}
+ 	DeleteDatabase(path);
+ }
++
++TEST_CASE("Merger validity no-op guard preserves overlays snapshots and rollback", "[merger][validityreuse]") {
++	auto path = TestCreatePath("merger_validity_noop.db");
++	DeleteDatabase(path);
++	const idx_t rows = STANDARD_VECTOR_SIZE * 2 + 13;
++	{
++		DuckDB db(path);
++		Connection con(db), reader(db);
++		GroupingQuery(con, "CREATE TABLE validity_noop(id BIGINT PRIMARY KEY, n BIGINT)");
++		GroupingQuery(con, "INSERT INTO validity_noop SELECT i, i FROM range(" + std::to_string(rows) + ") t(i)");
++		GroupingQuery(con, "CHECKPOINT");
++		auto merge = [&](int64_t generation, bool nulls) {
++			DataChunk batch;
++			batch.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::BIGINT}, rows);
++			batch.SetCardinality(rows);
++			for (idx_t i = 0; i < rows; i++) {
++				auto id = rows - 1 - i;
++				batch.SetValue(0, i, Value::BIGINT(id));
++				batch.SetValue(1, i, nulls && id % 3 == 0 ? Value(LogicalType::BIGINT)
++				                                              : Value::BIGINT(generation + id));
++			}
++			Merger merger(con, "validity_noop");
++			merger.AppendDataChunk(batch);
++			merger.Close();
++		};
++		merge(1000, false);
++		GroupingQuery(reader, "BEGIN");
++		REQUIRE(ConflictScalar(reader, "SELECT n FROM validity_noop WHERE id=0") == 1000);
++		GroupingQuery(con, "BEGIN");
++		merge(2000, true);
++		merge(3000, false); // Original storage is all valid, but the overlay must still be updated.
++		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM validity_noop WHERE n IS DISTINCT FROM id+3000") == 0);
++		REQUIRE(ConflictScalar(reader, "SELECT n FROM validity_noop WHERE id=0") == 1000);
++		GroupingQuery(con, "ROLLBACK");
++		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM validity_noop WHERE n IS DISTINCT FROM id+1000") == 0);
++		GroupingQuery(reader, "ROLLBACK");
++
++		GroupingQuery(reader, "BEGIN");
++		REQUIRE(ConflictScalar(reader, "SELECT n FROM validity_noop WHERE id=0") == 1000);
++		GroupingQuery(con, "BEGIN");
++		merge(2000, true);
++		REQUIRE(reader.Query("UPDATE validity_noop SET n=NULL WHERE id=0")->HasError());
++		GroupingQuery(reader, "ROLLBACK");
++		GroupingQuery(con, "COMMIT");
++		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM validity_noop WHERE n IS DISTINCT FROM CASE WHEN id%3=0 THEN NULL ELSE id+2000 END") == 0);
++		merge(4000, false);
++		GroupingQuery(con, "CHECKPOINT");
++		merge(5000, false); // Re-enter the no-overlay path after checkpointing.
++		GroupingQuery(con, "CHECKPOINT");
++	}
++	{
++		DuckDB db(path);
++		Connection con(db);
++		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM validity_noop WHERE n IS DISTINCT FROM id+5000") == 0);
++	}
++	DeleteDatabase(path);
++}
++
++TEST_CASE("Merger numeric gather refreshes validity and checks constraints", "[merger][payloadreuse]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	const idx_t rows = STANDARD_VECTOR_SIZE * 3 + 17;
++	GroupingQuery(con, "CREATE TABLE gather_numeric(id BIGINT PRIMARY KEY, n BIGINT CHECK(n>=0), d DOUBLE, u USMALLINT)");
++	GroupingQuery(con, "INSERT INTO gather_numeric SELECT i, i, i::DOUBLE, (i%65535)::USMALLINT FROM range(" + std::to_string(rows) + ") t(i)");
++	auto merge = [&](bool invalid) {
++		DataChunk batch;
++		batch.Initialize(Allocator::DefaultAllocator(),
++		                 {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::DOUBLE, LogicalType::USMALLINT}, rows);
++		batch.SetCardinality(rows);
++		for (idx_t i = 0; i < rows; i++) {
++			auto id = rows - 1 - i;
++			batch.SetValue(0, i, Value::BIGINT(id));
++			batch.SetValue(1, i, invalid && id == rows - 1 ? Value::BIGINT(-1)
++				                         : (id / STANDARD_VECTOR_SIZE) % 2 == 0 ? Value(LogicalType::BIGINT)
++				                                                                         : Value::BIGINT(id + 1000000));
++			batch.SetValue(2, i, Value::DOUBLE(double(id) + 0.5));
++			batch.SetValue(3, i, Value::USMALLINT((id + 3) % 65535));
++		}
++		Merger merger(con, "gather_numeric");
++		merger.AppendDataChunk(batch);
++		merger.Close();
++	};
++	GroupingQuery(con, "BEGIN");
++	REQUIRE_THROWS(merge(true));
++	GroupingQuery(con, "ROLLBACK");
++	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE n IS DISTINCT FROM id OR d<>id OR u<>id%65535") == 0);
++	merge(false);
++	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE n IS DISTINCT FROM CASE WHEN (id // " + std::to_string(STANDARD_VECTOR_SIZE) + ")%2=0 THEN NULL ELSE id+1000000 END OR d<>id+0.5 OR u<>(id+3)%65535") == 0);
++	// Updated values lie outside the old range: statistics must not prune matching rows.
++	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE n>=1000000") == int64_t(STANDARD_VECTOR_SIZE + 17));
++	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE d>=" + std::to_string(rows - 1) + ".5") == 1);
++}
+ // end Anybase changes

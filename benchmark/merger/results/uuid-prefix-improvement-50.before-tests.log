@@ -1,0 +1,7 @@
+Filters: [artprefix]
+
+[0/1] (0%): ART prefix comparisons preserve string hits and misses at word boundaries
+[1/1] (100%): ART prefix comparisons preserve string hits and misses at word boundaries
+===============================================================================
+All tests passed (8383 assertions in 1 test case)
+

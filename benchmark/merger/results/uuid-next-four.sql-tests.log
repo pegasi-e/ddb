@@ -1,0 +1,33 @@
+Filters: test/sql/upsert/upsert_multiple_constraints.test,test/sql/upsert/upsert_conflict_target_index.test,test/sql/upsert/upsert_duplicates_issue.test,test/sql/upsert/upsert_transaction.test,test/sql/constraints/unique/test_unique_multi_constraint.test,test/sql/constraints/foreignkey/test_fk_transaction.test,test/sql/constraints/foreignkey/test_fk_rollback.test,test/sql/index/art/types/test_art_varchar.test,test/sql/index/art/nodes/test_art_prefixes_restart.test,test/sql/index/art/storage/test_art_storage_long_prefixes.test,test/sql/index/art/create_drop/test_art_big_compound_key.test,test/sql/index/art/constraints/test_art_compound_key_changes.test,test/sql/index/art/scan/test_random_uuid.test,test/sql/index/art/constraints/test_art_tx_deletes_varchar.test,test/sql/index/art/nodes/test_art_prefix_edge_cases.test_slow,test/sql/index/art/nodes/test_art_prefixes.test_slow,test/sql/index/art/nodes/test_art_prefix_transform_deprecated_create.test,test/sql/index/art/nodes/test_art_leaf_coverage.test,test/sql/index/art/nodes/test_art_nested_leaf_coverage.test,test/sql/update/test_update_mix.test,test/sql/update/null_update_merge_transaction.test,test/sql/update/test_null_update.test,test/sql/update/test_update_with_non_regular_type.test,test/sql/update/test_string_update_rollback_null.test,test/sql/update/update_null_integers.test,test/sql/update/test_multiple_assignment.test,test/sql/update/update_after_commit.test
+
+[0/27] (0%): test/sql/update/null_update_merge_transaction.test
+[1/27] (3%): test/sql/update/update_after_commit.test
+[2/27] (7%): test/sql/update/update_null_integers.test
+[3/27] (11%): test/sql/update/test_multiple_assignment.test
+[4/27] (14%): test/sql/update/test_null_update.test
+[5/27] (18%): test/sql/update/test_update_mix.test
+[6/27] (22%): test/sql/update/test_string_update_rollback_null.test
+[7/27] (25%): test/sql/update/test_update_with_non_regular_type.test
+[8/27] (29%): test/sql/constraints/unique/test_unique_multi_constraint.test
+[9/27] (33%): test/sql/constraints/foreignkey/test_fk_rollback.test
+[10/27] (37%): test/sql/constraints/foreignkey/test_fk_transaction.test
+[11/27] (40%): test/sql/upsert/upsert_transaction.test
+[12/27] (44%): test/sql/upsert/upsert_duplicates_issue.test
+[13/27] (48%): test/sql/upsert/upsert_multiple_constraints.test
+[14/27] (51%): test/sql/upsert/upsert_conflict_target_index.test
+[15/27] (55%): test/sql/index/art/types/test_art_varchar.test
+[16/27] (59%): test/sql/index/art/constraints/test_art_compound_key_changes.test
+[17/27] (62%): test/sql/index/art/constraints/test_art_tx_deletes_varchar.test
+[18/27] (66%): test/sql/index/art/nodes/test_art_prefix_edge_cases.test_slow
+[19/27] (70%): test/sql/index/art/nodes/test_art_prefixes_restart.test
+[20/27] (74%): test/sql/index/art/nodes/test_art_nested_leaf_coverage.test
+[21/27] (77%): test/sql/index/art/nodes/test_art_prefixes.test_slow
+[22/27] (81%): test/sql/index/art/nodes/test_art_prefix_transform_deprecated_create.test
+[23/27] (85%): test/sql/index/art/nodes/test_art_leaf_coverage.test
+[24/27] (88%): test/sql/index/art/scan/test_random_uuid.test
+[25/27] (92%): test/sql/index/art/storage/test_art_storage_long_prefixes.test
+[26/27] (96%): test/sql/index/art/create_drop/test_art_big_compound_key.test
+[27/27] (100%): test/sql/index/art/create_drop/test_art_big_compound_key.test
+===============================================================================
+All tests passed (937 assertions in 27 test cases)
+

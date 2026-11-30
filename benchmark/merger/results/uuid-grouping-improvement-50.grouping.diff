@@ -1,0 +1,63 @@
+--- a/src/storage/data_table.cpp
++++ b/src/storage/data_table.cpp
+@@ -2038,8 +2038,7 @@
+ }
+ 
+ struct GroupedUpdate {
+-	explicit GroupedUpdate() {
+-		count = 0;
++	GroupedUpdate() : count(0) {
+ 	}
+ 
+ 	void Initialize(idx_t size) {
+@@ -2048,7 +2047,6 @@
+ 
+ 	SelectionVector sel;
+ 	idx_t count;
+-	vector<row_t> ids;
+ };
+ 
+ static map<std::tuple<idx_t, idx_t>, GroupedUpdate> GroupUpdatesByRowGroup(DataChunk &conflict_chunk, Vector &row_ids,
+@@ -2058,27 +2056,29 @@
+ 
+ 	auto flat_row_ids = FlatVector::GetData<row_t>(row_ids);
+ 	map<std::tuple<idx_t, idx_t>, GroupedUpdate> grouped_updates;
++	// Duplicate targets have already been rejected. Each bucket contains distinct
++	// rows from one storage vector, so it never needs row-group-sized capacity.
++	const auto group_capacity = MinValue<idx_t>(STANDARD_VECTOR_SIZE, conflict_chunk.size());
+ 	for (idx_t i = 0; i < conflict_chunk.size(); i++) {
+ 		auto row_group = row_groups->GetRowGroupByRowNumber(UnsafeNumericCast<idx_t>(flat_row_ids[i]));
+ 		auto rg_index = row_group->GetIndex();
+ 		auto c_index = ((idx_t)flat_row_ids[i] - row_group->GetRowStart()) / STANDARD_VECTOR_SIZE;
+ 		auto key = std::make_tuple(rg_index, c_index);
+ 
+-		if (grouped_updates.find(key) == grouped_updates.end()) {
+-			GroupedUpdate grouped_update;
+-			grouped_update.Initialize(row_group->GetNode().count);
++		// One tree lookup per row. The hint also avoids a second lookup on insertion.
++		auto entry = grouped_updates.lower_bound(key);
++		if (entry == grouped_updates.end() || entry->first != key) {
++			entry = grouped_updates.emplace_hint(entry, key, GroupedUpdate());
++			entry->second.Initialize(group_capacity);
+ 			if (auto profile = ActiveMergerProfile()) {
+ 				profile->groups++;
+-				profile->selection_slots += row_group->GetNode().count;
+-			}
+-			grouped_updates[key] = std::move(grouped_update);
+-		}
+-
+-		auto grouped_update = std::move(grouped_updates[key]);
+-
+-		grouped_update.sel.set_index(grouped_update.count, i);
+-		grouped_update.count++;
+-		grouped_updates[key] = std::move(grouped_update);
++				profile->selection_slots += group_capacity;
++			}
++		}
++
++		auto &group = entry->second;
++		D_ASSERT(group.count < group_capacity);
++		group.sel.set_index(group.count++, i);
+ 	}
+ 
+ 	return grouped_updates;

@@ -1,0 +1,15 @@
+Filters: [merger]
+
+[0/9] (0%): Unordered Merger grouping preserves full buckets and partial row groups
+[1/9] (11%): Merger duplicate-target checks preserve ordered and sparse inputs
+[2/9] (22%): Merger duplicate-target checks handle transaction-local row IDs
+[3/9] (33%): Conflict recording deduplicates input positions across indexes
+[4/9] (44%): Conflict recording preserves empty and finished manager behavior
+[5/9] (55%): Hit dispatch preserves secondary hits and foreign key null checks
+[6/9] (66%): SQL conflict checks retain secondary unique and null semantics
+[7/9] (77%): Conflict checks choose visible row IDs after delete and reinsertion
+[8/9] (88%): Anybase merger preserves defaults and updates rows across row groups
+[9/9] (100%): Anybase merger preserves defaults and updates rows across row groups
+===============================================================================
+All tests passed (257 assertions in 9 test cases)
+

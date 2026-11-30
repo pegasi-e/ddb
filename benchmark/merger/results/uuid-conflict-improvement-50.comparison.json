@@ -1,0 +1,60 @@
+{
+  "control_append_ms": {
+    "before": {
+      "mean": 674.89000076,
+      "median": 641.2548955,
+      "min": 564.367875,
+      "max": 1177.688458,
+      "p90": 885.1884494,
+      "p95": 890.6053981,
+      "p99": 1067.6285985799996
+    },
+    "after": {
+      "mean": 627.92197586,
+      "median": 581.3120415,
+      "min": 533.244083,
+      "max": 1019.377333,
+      "p90": 860.1542875,
+      "p95": 930.33239405,
+      "p99": 994.2688960799999
+    },
+    "median_reduction_percent": 9.347742125736334
+  },
+  "art_lookup_record_ms": {
+    "before": {
+      "mean": 314.16629172,
+      "median": 297.968729,
+      "min": 261.6175,
+      "max": 562.423584,
+      "p90": 378.8109331,
+      "p95": 410.69157055,
+      "p99": 556.9562247599999
+    },
+    "after": {
+      "mean": 277.22259248,
+      "median": 265.1786045,
+      "min": 235.227666,
+      "max": 506.875626,
+      "p90": 305.02176690000005,
+      "p95": 367.4321275999999,
+      "p99": 490.69758167
+    },
+    "mean_reduction_percent": 11.759281696881086
+  },
+  "tests": {
+    "merger": {
+      "assertions": 139,
+      "cases": 6,
+      "passed": true
+    },
+    "existing_sql": {
+      "assertions": 146,
+      "cases": 7,
+      "passed": true
+    }
+  },
+  "test_source_sha256": {
+    "test/appender/test_merger_conflicts.cpp": "154cb51a5622edf1f9638e176c1cee616ec399c21e3ac411ed10d5a499f85c19"
+  },
+  "known_issue": "Pre-existing multi-row ON CONFLICT DO NOTHING with NULL unique keys retains one of two input rows; observed before this optimization and reproduced afterward. Not fixed here."
+}

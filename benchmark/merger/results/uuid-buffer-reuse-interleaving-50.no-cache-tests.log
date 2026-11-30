@@ -1,0 +1,10 @@
+Filters: [bufferreuse],[artdispatch]
+
+[0/4] (0%): ART lookup dispatch preserves node types and terminal node identity
+[1/4] (25%): ART buffer lookup pins survive collisions and unwind before allocator mutation
+[2/4] (50%): Large Merger buffer reuse survives cold indexes rollback and checkpoint
+[3/4] (75%): Large Merger conflict verification reports the first input error after nulls
+[4/4] (100%): Large Merger conflict verification reports the first input error after nulls
+===============================================================================
+All tests passed (5284 assertions in 4 test cases)
+

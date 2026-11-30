@@ -1,0 +1,35 @@
+--- a/src/storage/data_table.cpp
++++ b/src/storage/data_table.cpp
+@@ -1,5 +1,7 @@
+ #include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/storage/data_table.hpp"
++
++#include <algorithm>
+ #include "duckdb/storage/table/data_table_info.hpp"
+ #include "duckdb/transaction/commit_state.hpp"
+ 
+@@ -2094,8 +2096,24 @@
+ 
+ 	idx_t updated_tuples = 0;
+ 	auto grouped_updates = GroupUpdatesByRowGroup(conflict_chunk, row_ids, row_groups);
++	auto row_id_data = FlatVector::GetData<row_t>(row_ids);
+ 
+ 	for (auto &kvp : grouped_updates) {
++		// Sort the shared selection once, before slicing both row IDs and payloads.
++		// Each column (including validity) can then use its existing sorted fast path.
++		MergerProfileScope sort_timer(MergerProfilePhase::GROUP_SORT);
++		auto selection = kvp.second.sel.data();
++		auto selection_end = selection + kvp.second.count;
++		auto compare_rows = [row_id_data](sel_t a, sel_t b) { return row_id_data[a] < row_id_data[b]; };
++		if (!std::is_sorted(selection, selection_end, compare_rows)) {
++			std::sort(selection, selection_end, compare_rows);
++			if (auto profile = ActiveMergerProfile()) {
++				profile->group_sorts++;
++			}
++		} else if (auto profile = ActiveMergerProfile()) {
++			profile->group_sort_fast_paths++;
++		}
++		sort_timer.Finish();
+ 		duckdb::DataChunk data_chunk;
+ 		data_chunk.Initialize(context, conflict_chunk.GetTypes());
+ 		data_chunk.Reference(conflict_chunk);

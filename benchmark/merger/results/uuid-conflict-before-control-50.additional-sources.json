@@ -1,0 +1,4 @@
+{
+  "src/common/types/conflict_manager.cpp": "5dd7c13b8b902dc670acdb8bf77d797c7a885f69336d0c8d28d56d8dd94a9a06",
+  "src/include/duckdb/common/types/conflict_manager.hpp": "1a2cdf2c5566a0d3b20184187d942f99c0cebd434e5576a36cee8d84be4a443d"
+}

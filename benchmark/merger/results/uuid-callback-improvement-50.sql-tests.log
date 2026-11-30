@@ -1,0 +1,13 @@
+Filters: test/sql/upsert/upsert_multiple_constraints.test,test/sql/upsert/upsert_conflict_target_index.test,test/sql/upsert/upsert_duplicates_issue.test,test/sql/upsert/upsert_transaction.test,test/sql/constraints/unique/test_unique_multi_constraint.test,test/sql/constraints/foreignkey/test_fk_transaction.test,test/sql/constraints/foreignkey/test_fk_rollback.test
+
+[0/7] (0%): test/sql/constraints/unique/test_unique_multi_constraint.test
+[1/7] (14%): test/sql/constraints/foreignkey/test_fk_rollback.test
+[2/7] (28%): test/sql/constraints/foreignkey/test_fk_transaction.test
+[3/7] (42%): test/sql/upsert/upsert_transaction.test
+[4/7] (57%): test/sql/upsert/upsert_duplicates_issue.test
+[5/7] (71%): test/sql/upsert/upsert_multiple_constraints.test
+[6/7] (85%): test/sql/upsert/upsert_conflict_target_index.test
+[7/7] (100%): test/sql/upsert/upsert_conflict_target_index.test
+===============================================================================
+All tests passed (146 assertions in 7 test cases)
+

@@ -1,0 +1,7 @@
+Filters: [merger][grouping]
+
+[0/1] (0%): Unordered Merger grouping preserves full buckets and partial row groups
+[1/1] (100%): Unordered Merger grouping preserves full buckets and partial row groups
+===============================================================================
+All tests passed (36 assertions in 1 test case)
+

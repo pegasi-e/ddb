@@ -1,0 +1,259 @@
+
+build/release/src/libduckdb.dylib:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000fd860c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)>:
+  fd860c: a9bc5ff8     	stp	x24, x23, [sp, #-0x40]!
+  fd8610: a90157f6     	stp	x22, x21, [sp, #0x10]
+  fd8614: a9024ff4     	stp	x20, x19, [sp, #0x20]
+  fd8618: a9037bfd     	stp	x29, x30, [sp, #0x30]
+  fd861c: 9100c3fd     	add	x29, sp, #0x30
+  fd8620: f9400037     	ldr	x23, [x1]
+  fd8624: d378fee9     	lsr	x9, x23, #56
+  fd8628: b4000f49     	cbz	x9, 0xfd8810 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x204>
+  fd862c: d378fae8     	ubfx	x8, x23, #56, #7
+  fd8630: 5100210a     	sub	w10, w8, #0x8
+  fd8634: 71000d5f     	cmp	w10, #0x3
+  fd8638: 540000e2     	b.hs	0xfd8654 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x48>
+  fd863c: aa0103e0     	mov	x0, x1
+  fd8640: a9437bfd     	ldp	x29, x30, [sp, #0x30]
+  fd8644: a9424ff4     	ldp	x20, x19, [sp, #0x20]
+  fd8648: a94157f6     	ldp	x22, x21, [sp, #0x10]
+  fd864c: a8c45ff8     	ldp	x24, x23, [sp], #0x40
+  fd8650: d65f03c0     	ret
+  fd8654: aa0303f3     	mov	x19, x3
+  fd8658: aa0203f4     	mov	x20, x2
+  fd865c: aa0003f5     	mov	x21, x0
+  fd8660: 7102053f     	cmp	w9, #0x81
+  fd8664: 540000cc     	b.gt	0xfd867c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x70>
+  fd8668: 7100093f     	cmp	w9, #0x2
+  fd866c: 54fffe80     	b.eq	0xfd863c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x30>
+  fd8670: 71001d3f     	cmp	w9, #0x7
+  fd8674: 540000c1     	b.ne	0xfd868c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x80>
+  fd8678: 17fffff1     	b	0xfd863c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x30>
+  fd867c: 7102093f     	cmp	w9, #0x82
+  fd8680: 54fffde0     	b.eq	0xfd863c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x30>
+  fd8684: 71021d3f     	cmp	w9, #0x87
+  fd8688: 54fffda0     	b.eq	0xfd863c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x30>
+  fd868c: b7fffd97     	tbnz	x23, #0x3f, 0xfd863c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x30>
+  fd8690: 7100051f     	cmp	w8, #0x1
+  fd8694: 54000341     	b.ne	0xfd86fc <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0xf0>
+  fd8698: 910622a0     	add	x0, x21, #0x188
+  fd869c: 97fffb0d     	bl	0xfd72d0 <duckdb::shared_ptr<std::__1::array<duckdb::unique_ptr<duckdb::FixedSizeAllocator, std::__1::default_delete<duckdb::FixedSizeAllocator>, false>, 9ul>, true>::operator*() const>
+  fd86a0: f9400000     	ldr	x0, [x0]
+  fd86a4: aa1703e1     	mov	x1, x23
+  fd86a8: 52800002     	mov	w2, #0x0                ; =0
+  fd86ac: 94004b4d     	bl	0xfeb3e0 <duckdb::FixedSizeAllocator::Get(duckdb::IndexPointer, bool)>
+  fd86b0: 3946a2a8     	ldrb	w8, [x21, #0x1a8]
+  fd86b4: 8b080017     	add	x23, x0, x8
+  fd86b8: 384016f6     	ldrb	w22, [x23], #0x1
+  fd86bc: 34000356     	cbz	w22, 0xfd8724 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x118>
+  fd86c0: d2800001     	mov	x1, #0x0                ; =0
+  fd86c4: f9400288     	ldr	x8, [x20]
+  fd86c8: eb130108     	subs	x8, x8, x19
+  fd86cc: 54fffb89     	b.ls	0xfd863c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x30>
+  fd86d0: eb16011f     	cmp	x8, x22
+  fd86d4: 54fffb43     	b.lo	0xfd863c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x30>
+  fd86d8: f9400688     	ldr	x8, [x20, #0x8]
+  fd86dc: 8b130101     	add	x1, x8, x19
+  fd86e0: 710046df     	cmp	w22, #0x11
+  fd86e4: 54000263     	b.lo	0xfd8730 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x124>
+  fd86e8: aa1603e2     	mov	x2, x22
+  fd86ec: 942e75a1     	bl	0x1b75d70 <_write+0x1b75d70>
+  fd86f0: aa1703e1     	mov	x1, x23
+  fd86f4: 340007c0     	cbz	w0, 0xfd87ec <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x1e0>
+  fd86f8: 14000046     	b	0xfd8810 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x204>
+  fd86fc: f9400688     	ldr	x8, [x20, #0x8]
+  fd8700: 38736902     	ldrb	w2, [x8, x19]
+  fd8704: aa1503e0     	mov	x0, x21
+  fd8708: aa1703e1     	mov	x1, x23
+  fd870c: 52800003     	mov	w3, #0x0                ; =0
+  fd8710: 940044f8     	bl	0xfe9af0 <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)>
+  fd8714: aa0003e1     	mov	x1, x0
+  fd8718: b4fff920     	cbz	x0, 0xfd863c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x30>
+  fd871c: 52800036     	mov	w22, #0x1               ; =1
+  fd8720: 14000033     	b	0xfd87ec <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x1e0>
+  fd8724: d2800016     	mov	x22, #0x0               ; =0
+  fd8728: aa1703e1     	mov	x1, x23
+  fd872c: 14000030     	b	0xfd87ec <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x1e0>
+  fd8730: 710022df     	cmp	w22, #0x8
+  fd8734: 540001a3     	b.lo	0xfd8768 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x15c>
+  fd8738: f9400008     	ldr	x8, [x0]
+  fd873c: f9400029     	ldr	x9, [x1]
+  fd8740: eb09011f     	cmp	x8, x9
+  fd8744: 54000661     	b.ne	0xfd8810 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x204>
+  fd8748: 8b160008     	add	x8, x0, x22
+  fd874c: f85f8108     	ldur	x8, [x8, #-0x8]
+  fd8750: 8b160029     	add	x9, x1, x22
+  fd8754: f85f8129     	ldur	x9, [x9, #-0x8]
+  fd8758: aa1703e1     	mov	x1, x23
+  fd875c: eb09011f     	cmp	x8, x9
+  fd8760: 54000460     	b.eq	0xfd87ec <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x1e0>
+  fd8764: 1400002b     	b	0xfd8810 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x204>
+  fd8768: 710012df     	cmp	w22, #0x4
+  fd876c: 540001a3     	b.lo	0xfd87a0 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x194>
+  fd8770: b9400008     	ldr	w8, [x0]
+  fd8774: b9400029     	ldr	w9, [x1]
+  fd8778: 6b09011f     	cmp	w8, w9
+  fd877c: 540004a1     	b.ne	0xfd8810 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x204>
+  fd8780: 8b160008     	add	x8, x0, x22
+  fd8784: b85fc108     	ldur	w8, [x8, #-0x4]
+  fd8788: 8b160029     	add	x9, x1, x22
+  fd878c: b85fc129     	ldur	w9, [x9, #-0x4]
+  fd8790: aa1703e1     	mov	x1, x23
+  fd8794: 6b09011f     	cmp	w8, w9
+  fd8798: 540002a0     	b.eq	0xfd87ec <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x1e0>
+  fd879c: 1400001d     	b	0xfd8810 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x204>
+  fd87a0: 710006df     	cmp	w22, #0x1
+  fd87a4: 540000e1     	b.ne	0xfd87c0 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x1b4>
+  fd87a8: 39400008     	ldrb	w8, [x0]
+  fd87ac: 39400029     	ldrb	w9, [x1]
+  fd87b0: 6b09011f     	cmp	w8, w9
+  fd87b4: 540002e1     	b.ne	0xfd8810 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x204>
+  fd87b8: aa1703e1     	mov	x1, x23
+  fd87bc: 17ffffd8     	b	0xfd871c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x110>
+  fd87c0: 79400008     	ldrh	w8, [x0]
+  fd87c4: 79400029     	ldrh	w9, [x1]
+  fd87c8: 6b09011f     	cmp	w8, w9
+  fd87cc: 54000221     	b.ne	0xfd8810 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x204>
+  fd87d0: 8b160008     	add	x8, x0, x22
+  fd87d4: 785fe108     	ldurh	w8, [x8, #-0x2]
+  fd87d8: 8b160029     	add	x9, x1, x22
+  fd87dc: 785fe129     	ldurh	w9, [x9, #-0x2]
+  fd87e0: aa1703e1     	mov	x1, x23
+  fd87e4: 6b09011f     	cmp	w8, w9
+  fd87e8: 54000141     	b.ne	0xfd8810 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x204>
+  fd87ec: f9400037     	ldr	x23, [x1]
+  fd87f0: d378fee9     	lsr	x9, x23, #56
+  fd87f4: b40000e9     	cbz	x9, 0xfd8810 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x204>
+  fd87f8: 8b160273     	add	x19, x19, x22
+  fd87fc: d378fae8     	ubfx	x8, x23, #56, #7
+  fd8800: 5100210a     	sub	w10, w8, #0x8
+  fd8804: 71000d5f     	cmp	w10, #0x3
+  fd8808: 54fff2c2     	b.hs	0xfd8660 <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x54>
+  fd880c: 17ffff8c     	b	0xfd863c <duckdb::ARTOperator::Lookup(duckdb::ART&, duckdb::Node const&, duckdb::ARTKey const&, unsigned long long)+0x30>
+  fd8810: d2800001     	mov	x1, #0x0                ; =0
+  fd8814: aa0103e0     	mov	x0, x1
+  fd8818: a9437bfd     	ldp	x29, x30, [sp, #0x30]
+  fd881c: a9424ff4     	ldp	x20, x19, [sp, #0x20]
+  fd8820: a94157f6     	ldp	x22, x21, [sp, #0x10]
+  fd8824: a8c45ff8     	ldp	x24, x23, [sp], #0x40
+  fd8828: d65f03c0     	ret
+
+
+build/release/src/libduckdb.dylib:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000fe9af0 <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)>:
+  fe9af0: d10143ff     	sub	sp, sp, #0x50
+  fe9af4: a90257f6     	stp	x22, x21, [sp, #0x20]
+  fe9af8: a9034ff4     	stp	x20, x19, [sp, #0x30]
+  fe9afc: a9047bfd     	stp	x29, x30, [sp, #0x40]
+  fe9b00: 910103fd     	add	x29, sp, #0x40
+  fe9b04: aa0303f3     	mov	x19, x3
+  fe9b08: aa0203f4     	mov	x20, x2
+  fe9b0c: aa0103f5     	mov	x21, x1
+  fe9b10: d378f828     	ubfx	x8, x1, #56, #7
+  fe9b14: 39007fe8     	strb	w8, [sp, #0x1f]
+  fe9b18: 7100111f     	cmp	w8, #0x4
+  fe9b1c: 5400024c     	b.gt	0xfe9b64 <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)+0x74>
+  fe9b20: 71000d1f     	cmp	w8, #0x3
+  fe9b24: 540004a0     	b.eq	0xfe9bb8 <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)+0xc8>
+  fe9b28: 7100111f     	cmp	w8, #0x4
+  fe9b2c: 540007a1     	b.ne	0xfe9c20 <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)+0x130>
+  fe9b30: 91062000     	add	x0, x0, #0x188
+  fe9b34: 97ffb5e7     	bl	0xfd72d0 <duckdb::shared_ptr<std::__1::array<duckdb::unique_ptr<duckdb::FixedSizeAllocator, std::__1::default_delete<duckdb::FixedSizeAllocator>, false>, 9ul>, true>::operator*() const>
+  fe9b38: f9400c00     	ldr	x0, [x0, #0x18]
+  fe9b3c: aa1503e1     	mov	x1, x21
+  fe9b40: 52800022     	mov	w2, #0x1                ; =1
+  fe9b44: 94000627     	bl	0xfeb3e0 <duckdb::FixedSizeAllocator::Get(duckdb::IndexPointer, bool)>
+  fe9b48: aa1403e1     	mov	x1, x20
+  fe9b4c: aa1303e2     	mov	x2, x19
+  fe9b50: a9447bfd     	ldp	x29, x30, [sp, #0x40]
+  fe9b54: a9434ff4     	ldp	x20, x19, [sp, #0x30]
+  fe9b58: a94257f6     	ldp	x22, x21, [sp, #0x20]
+  fe9b5c: 910143ff     	add	sp, sp, #0x50
+  fe9b60: 14001c9e     	b	0xff0dd8 <duckdb::BaseNode<(unsigned char)16, (duckdb::NType)4>::GetChild(duckdb::BaseNode<(unsigned char)16, (duckdb::NType)4>&, unsigned char, bool)>
+  fe9b64: 7100151f     	cmp	w8, #0x5
+  fe9b68: 54000420     	b.eq	0xfe9bec <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)+0xfc>
+  fe9b6c: 7100191f     	cmp	w8, #0x6
+  fe9b70: 54000581     	b.ne	0xfe9c20 <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)+0x130>
+  fe9b74: 91062000     	add	x0, x0, #0x188
+  fe9b78: 97ffb5d6     	bl	0xfd72d0 <duckdb::shared_ptr<std::__1::array<duckdb::unique_ptr<duckdb::FixedSizeAllocator, std::__1::default_delete<duckdb::FixedSizeAllocator>, false>, 9ul>, true>::operator*() const>
+  fe9b7c: f9401400     	ldr	x0, [x0, #0x28]
+  fe9b80: aa1503e1     	mov	x1, x21
+  fe9b84: 52800022     	mov	w2, #0x1                ; =1
+  fe9b88: 94000616     	bl	0xfeb3e0 <duckdb::FixedSizeAllocator::Get(duckdb::IndexPointer, bool)>
+  fe9b8c: 8b344c08     	add	x8, x0, w20, uxtw #3
+  fe9b90: 91002100     	add	x0, x8, #0x8
+  fe9b94: 37000093     	tbnz	w19, #0x0, 0xfe9ba4 <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)+0xb4>
+  fe9b98: 39401c08     	ldrb	w8, [x0, #0x7]
+  fe9b9c: f100011f     	cmp	x8, #0x0
+  fe9ba0: 9a9f1000     	csel	x0, x0, xzr, ne
+  fe9ba4: a9447bfd     	ldp	x29, x30, [sp, #0x40]
+  fe9ba8: a9434ff4     	ldp	x20, x19, [sp, #0x30]
+  fe9bac: a94257f6     	ldp	x22, x21, [sp, #0x20]
+  fe9bb0: 910143ff     	add	sp, sp, #0x50
+  fe9bb4: d65f03c0     	ret
+  fe9bb8: 91062000     	add	x0, x0, #0x188
+  fe9bbc: 97ffb5c5     	bl	0xfd72d0 <duckdb::shared_ptr<std::__1::array<duckdb::unique_ptr<duckdb::FixedSizeAllocator, std::__1::default_delete<duckdb::FixedSizeAllocator>, false>, 9ul>, true>::operator*() const>
+  fe9bc0: f9400800     	ldr	x0, [x0, #0x10]
+  fe9bc4: aa1503e1     	mov	x1, x21
+  fe9bc8: 52800022     	mov	w2, #0x1                ; =1
+  fe9bcc: 94000605     	bl	0xfeb3e0 <duckdb::FixedSizeAllocator::Get(duckdb::IndexPointer, bool)>
+  fe9bd0: aa1403e1     	mov	x1, x20
+  fe9bd4: aa1303e2     	mov	x2, x19
+  fe9bd8: a9447bfd     	ldp	x29, x30, [sp, #0x40]
+  fe9bdc: a9434ff4     	ldp	x20, x19, [sp, #0x30]
+  fe9be0: a94257f6     	ldp	x22, x21, [sp, #0x20]
+  fe9be4: 910143ff     	add	sp, sp, #0x50
+  fe9be8: 14001c39     	b	0xff0ccc <duckdb::BaseNode<(unsigned char)4, (duckdb::NType)3>::GetChild(duckdb::BaseNode<(unsigned char)4, (duckdb::NType)3>&, unsigned char, bool)>
+  fe9bec: 91062000     	add	x0, x0, #0x188
+  fe9bf0: 97ffb5b8     	bl	0xfd72d0 <duckdb::shared_ptr<std::__1::array<duckdb::unique_ptr<duckdb::FixedSizeAllocator, std::__1::default_delete<duckdb::FixedSizeAllocator>, false>, 9ul>, true>::operator*() const>
+  fe9bf4: f9401000     	ldr	x0, [x0, #0x20]
+  fe9bf8: aa1503e1     	mov	x1, x21
+  fe9bfc: 52800022     	mov	w2, #0x1                ; =1
+  fe9c00: 940005f8     	bl	0xfeb3e0 <duckdb::FixedSizeAllocator::Get(duckdb::IndexPointer, bool)>
+  fe9c04: aa1403e1     	mov	x1, x20
+  fe9c08: aa1303e2     	mov	x2, x19
+  fe9c0c: a9447bfd     	ldp	x29, x30, [sp, #0x40]
+  fe9c10: a9434ff4     	ldp	x20, x19, [sp, #0x30]
+  fe9c14: a94257f6     	ldp	x22, x21, [sp, #0x20]
+  fe9c18: 910143ff     	add	sp, sp, #0x50
+  fe9c1c: 14001cb0     	b	0xff0edc <duckdb::optional_ptr<duckdb::Node, false> duckdb::Node48::GetChild<duckdb::Node48>(duckdb::Node48&, unsigned char, bool)>
+  fe9c20: 52800200     	mov	w0, #0x10               ; =16
+  fe9c24: 942e2f30     	bl	0x1b758e4 <_write+0x1b758e4>
+  fe9c28: aa0003f3     	mov	x19, x0
+  fe9c2c: b0007761     	adrp	x1, 0x1ed6000 <duckdb::BaseUUID::ToString(duckdb::hugeint_t, char*)::$_0::operator()(unsigned long long, char*, unsigned long long&) const::HEX_DIGITS+0xe70f>
+  fe9c30: 912ef021     	add	x1, x1, #0xbbc
+  fe9c34: 910003e0     	mov	x0, sp
+  fe9c38: 940f6513     	bl	0x13c3084 <std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>>::basic_string[abi:nqe210106]<0>(char const*)>
+  fe9c3c: 52800035     	mov	w21, #0x1               ; =1
+  fe9c40: 910003e1     	mov	x1, sp
+  fe9c44: 91007fe2     	add	x2, sp, #0x1f
+  fe9c48: aa1303e0     	mov	x0, x19
+  fe9c4c: 97fffd89     	bl	0xfe9270 <duckdb::InternalException::InternalException<duckdb::NType&>(std::__1::basic_string<char, std::__1::char_traits<char>, std::__1::allocator<char>> const&, duckdb::NType&)>
+  fe9c50: 52800015     	mov	w21, #0x0               ; =0
+  fe9c54: d0007c21     	adrp	x1, 0x1f6f000 <_write+0x1f6f000>
+  fe9c58: 91350021     	add	x1, x1, #0xd40
+  fe9c5c: d0001ec2     	adrp	x2, 0x13c3000 <std::__1::pair<std::__1::__hash_iterator<std::__1::__hash_node<libfsst::QSymbol, void*>*>, bool> std::__1::__hash_table<libfsst::QSymbol, std::__1::hash<libfsst::QSymbol>, std::__1::equal_to<libfsst::QSymbol>, std::__1::allocator<libfsst::QSymbol>>::__emplace_unique_key_args<libfsst::QSymbol, libfsst::QSymbol const&>(libfsst::QSymbol const&, libfsst::QSymbol const&)+0x2f8>
+  fe9c60: 9104b042     	add	x2, x2, #0x12c
+  fe9c64: aa1303e0     	mov	x0, x19
+  fe9c68: 942e2f40     	bl	0x1b75968 <_write+0x1b75968>
+  fe9c6c: d4200020     	brk	#0x1
+  fe9c70: aa0003f4     	mov	x20, x0
+  fe9c74: 39c05fe8     	ldrsb	w8, [sp, #0x17]
+  fe9c78: 36f800a8     	tbz	w8, #0x1f, 0xfe9c8c <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)+0x19c>
+  fe9c7c: f94003e0     	ldr	x0, [sp]
+  fe9c80: 942e2f0a     	bl	0x1b758a8 <_write+0x1b758a8>
+  fe9c84: 370000b5     	tbnz	w21, #0x0, 0xfe9c98 <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)+0x1a8>
+  fe9c88: 14000006     	b	0xfe9ca0 <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)+0x1b0>
+  fe9c8c: 35000075     	cbnz	w21, 0xfe9c98 <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)+0x1a8>
+  fe9c90: 14000004     	b	0xfe9ca0 <duckdb::optional_ptr<duckdb::Node, false> duckdb::GetChildInternal<duckdb::Node const>(duckdb::ART&, duckdb::Node const&, unsigned char, bool)+0x1b0>
+  fe9c94: aa0003f4     	mov	x20, x0
+  fe9c98: aa1303e0     	mov	x0, x19
+  fe9c9c: 942e2f24     	bl	0x1b7592c <_write+0x1b7592c>
+  fe9ca0: aa1403e0     	mov	x0, x20
+  fe9ca4: 942e2d1b     	bl	0x1b75110 <_write+0x1b75110>

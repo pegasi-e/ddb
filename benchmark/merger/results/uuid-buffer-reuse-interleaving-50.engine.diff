@@ -1,0 +1,290 @@
+--- before/src/include/duckdb/execution/index/fixed_size_allocator.hpp
++++ after/src/include/duckdb/execution/index/fixed_size_allocator.hpp
+@@ -26,6 +26,64 @@
+ //! It is also possible to directly request a C++ pointer to the underlying segment of an index pointer.
+ class FixedSizeAllocator {
+ public:
++	// start Anybase changes
++	//! A bounded lookup-only cache. Requires exclusive ART access and no allocator mutation.
++	//! Its independent pins outlive every returned address and are released before the ART lock.
++	class LookupCache {
++	public:
++		LookupCache() = default;
++		~LookupCache() {
++			if (owner) {
++				D_ASSERT(owner->lookup_cache == this);
++				owner->lookup_cache = nullptr;
++			}
++		}
++		LookupCache(const LookupCache &) = delete;
++		LookupCache &operator=(const LookupCache &) = delete;
++		void Bind(FixedSizeAllocator &allocator) {
++			D_ASSERT(!owner && !allocator.lookup_cache);
++			if (allocator.buffers.empty()) {
++				return;
++			}
++			idx_t capacity = 1;
++			while (capacity < allocator.buffers.size() && capacity < 256) {
++				capacity *= 2;
++			}
++			entries.resize(capacity);
++			owner = &allocator;
++			owner->lookup_cache = this;
++		}
++		data_ptr_t Resolve(const idx_t buffer_id, const bool dirty) {
++			auto &entry = entries[buffer_id & (entries.size() - 1)];
++			if (entry.id != buffer_id) {
++				auto it = owner->buffers.find(buffer_id);
++				D_ASSERT(it != owner->buffers.end());
++				auto &buffer = *it->second;
++				entry.pin = buffer.PinForLookup(dirty);
++				entry.base = entry.pin.Ptr();
++				entry.buffer = &buffer;
++				entry.dirty = dirty;
++				entry.id = buffer_id;
++			} else if (dirty && !entry.dirty) {
++				entry.pin = entry.buffer->PinForLookup(true);
++				entry.base = entry.pin.Ptr();
++				entry.dirty = true;
++			}
++			return entry.base;
++		}
++	private:
++		struct Entry {
++			idx_t id = NumericLimits<idx_t>::Maximum();
++			BufferHandle pin;
++			data_ptr_t base = nullptr;
++			FixedSizeBuffer *buffer = nullptr;
++			bool dirty = false;
++		};
++		FixedSizeAllocator *owner = nullptr;
++		unsafe_vector<Entry> entries;
++	};
++	// end Anybase changes
++
+ 	//! We can vacuum 10% or more of the total in-memory footprint
+ 	static constexpr uint8_t VACUUM_THRESHOLD = 10;
+ 
+@@ -69,6 +127,11 @@
+ 	inline data_ptr_t Get(const IndexPointer ptr, const bool dirty = true) {
+ 		D_ASSERT(ptr.GetOffset() < available_segments_per_buffer);
+ 		RecordARTBufferAccess(this, ptr.GetBufferId(), dirty);
++		// start Anybase changes
++		if (lookup_cache) {
++			return lookup_cache->Resolve(ptr.GetBufferId(), dirty) + ptr.GetOffset() * segment_size + bitmask_offset;
++		}
++		// end Anybase changes
+ 
+ 		auto buffer_it = buffers.find(ptr.GetBufferId());
+ 		D_ASSERT(buffer_it != buffers.end());
+@@ -187,6 +250,9 @@
+ 
+ 	//! Buffers containing the segments.
+ 	unordered_map<idx_t, unique_ptr<FixedSizeBuffer>> buffers;
++	// start Anybase changes
++	LookupCache *lookup_cache = nullptr;
++	// end Anybase changes
+ 	//! Buffers with free space.
+ 	unordered_set<idx_t> buffers_with_free_space;
+ 	//! Caches the next buffer to be filled up.
+--- before/src/include/duckdb/execution/index/fixed_size_buffer.hpp
++++ after/src/include/duckdb/execution/index/fixed_size_buffer.hpp
+@@ -51,6 +51,11 @@
+ 	~FixedSizeBuffer();
+ 
+ private:
++	// start Anybase changes
++	//! Return an independent pin of the current resident bytes, preserving dirty-access semantics.
++	BufferHandle PinForLookup(const bool dirty_p);
++	// end Anybase changes
++
+ 	//! Returns a pointer to the buffer in memory, and calls Deserialize, if the buffer is not in memory.
+ 	//! DEPRECATED. Use segment handles.
+ 	data_ptr_t GetDeprecated(const bool dirty_p = true) {
+--- before/src/execution/index/art/art.cpp
++++ after/src/execution/index/art/art.cpp
+@@ -954,21 +954,66 @@
+ 			buffer_profile.Register(i, (*allocators)[i].get());
+ 		}
+ 	}
++	// start Anybase changes
++	// Confined to the custom Merger's large-batch verification while holding this ART's lock.
++	array<FixedSizeAllocator::LookupCache, ALLOCATOR_COUNT> lookup_caches;
++	static const bool reuse_buffers = []() {
++		auto value = std::getenv("DUCKDB_ART_BUFFER_CACHE");
++		return !value || std::strcmp(value, "0") != 0;
++	}();
++	if (reuse_buffers && allow_non_standard_vector_size && owns_data && chunk.size() > STANDARD_VECTOR_SIZE) {
++		for (idx_t i = 0; i < allocators->size(); i++) {
++			lookup_caches[i].Bind(*(*allocators)[i]);
++		}
++	}
++	// end Anybase changes
+ 	optional_idx conflict_idx;
+-	for (idx_t i = 0; !conflict_idx.IsValid() && i < chunk.size(); i++) {
+-		if (keys[i].Empty()) {
+-			if (manager.AddNull(i)) {
+-				conflict_idx = i;
++	// start Anybase changes
++	static const idx_t lookup_lanes = []() -> idx_t {
++		auto value = std::getenv("DUCKDB_ART_LOOKUP_LANES");
++		if (value && std::strcmp(value, "1") == 0) {
++			return 1;
++		}
++		if (value && std::strcmp(value, "4") == 0) {
++			return 4;
++		}
++		return 8;
++	}();
++	if (lookup_lanes > 1 && allow_non_standard_vector_size && chunk.size() > STANDARD_VECTOR_SIZE) {
++		array<ARTOperator::LookupResult, 8> results;
++		for (idx_t base = 0; base < chunk.size() && !conflict_idx.IsValid(); base += lookup_lanes) {
++			auto count = MinValue<idx_t>(lookup_lanes, chunk.size() - base);
++			ARTOperator::LookupBatch(*this, tree, keys.data() + base, count, results);
++			for (idx_t lane = 0; lane < count && !conflict_idx.IsValid(); lane++) {
++				auto i = base + lane;
++				if (keys[i].Empty()) {
++					if (manager.AddNull(i)) {
++						conflict_idx = i;
++					}
++				} else if (results[lane].error) {
++					std::rethrow_exception(results[lane].error);
++				} else if (results[lane].leaf) {
++					VerifyLeaf(*results[lane].leaf, keys[i], DeleteIndexInfo(info.delete_indexes), manager, conflict_idx, i);
++				}
+ 			}
+-			continue;
+-		}
+-
+-		auto leaf = ARTOperator::Lookup(*this, tree, keys[i], 0);
+-		if (!leaf) {
+-			continue;
+-		}
+-		VerifyLeaf(*leaf, keys[i], DeleteIndexInfo(info.delete_indexes), manager, conflict_idx, i);
+-	}
++		}
++	} else {
++		for (idx_t i = 0; !conflict_idx.IsValid() && i < chunk.size(); i++) {
++			if (keys[i].Empty()) {
++				if (manager.AddNull(i)) {
++					conflict_idx = i;
++				}
++				continue;
++			}
++
++			auto leaf = ARTOperator::Lookup(*this, tree, keys[i], 0);
++			if (!leaf) {
++				continue;
++			}
++			VerifyLeaf(*leaf, keys[i], DeleteIndexInfo(info.delete_indexes), manager, conflict_idx, i);
++		}
++	}
++	// end Anybase changes
+ 
+ 	manager.FinishLookup();
+ 	lookup_timer.Finish();
+--- before/src/include/duckdb/execution/index/art/art_operator.hpp
++++ after/src/include/duckdb/execution/index/art/art_operator.hpp
+@@ -13,6 +13,9 @@
+ #include "duckdb/execution/index/art/prefix.hpp"
+ #include "duckdb/execution/index/art/leaf.hpp"
+ #include "duckdb/execution/index/art/base_node.hpp"
++// start Anybase changes
++#include <exception>
++// end Anybase changes
+ 
+ namespace duckdb {
+ 
+@@ -88,6 +91,69 @@
+ 
+ 		return nullptr;
+ 	}
++
++	// start Anybase changes
++	struct LookupResult {
++		unsafe_optional_ptr<const Node> leaf;
++		std::exception_ptr error;
++	};
++	//! Advance independent traversals one hop per lane, without changing node dispatch.
++	//! Errors are deferred so the caller can verify leaves and report errors in input order.
++	static void LookupBatch(ART &art, const Node &root, const ARTKey *keys, idx_t count,
++	                        array<LookupResult, 8> &results) {
++		D_ASSERT(count <= 8);
++		struct Lane {
++			const Node *node;
++			idx_t depth;
++			bool done;
++		};
++		array<Lane, 8> lanes;
++		idx_t pending = count;
++		for (idx_t i = 0; i < count; i++) {
++			lanes[i] = {&root, 0, keys[i].Empty()};
++			pending -= lanes[i].done;
++			results[i].leaf = nullptr;
++			results[i].error = std::exception_ptr();
++		}
++		while (pending) {
++			for (idx_t i = 0; i < count; i++) {
++				auto &lane = lanes[i];
++				if (lane.done) {
++					continue;
++				}
++				try {
++					auto &node = *lane.node;
++					if (!node.HasMetadata()) {
++						lane.done = true;
++					} else if (node.IsAnyLeaf() || node.GetGateStatus() == GateStatus::GATE_SET) {
++						results[i].leaf = lane.node;
++						lane.done = true;
++					} else if (node.GetType() == NType::PREFIX) {
++						Prefix prefix(art, node);
++						const idx_t size = prefix.data[art.PrefixCount()];
++						if (size && (lane.depth >= keys[i].len || size > keys[i].len - lane.depth ||
++						             !PrefixMatches(prefix.data, keys[i].data + lane.depth, size))) {
++							lane.done = true;
++						} else {
++							lane.depth += size;
++							lane.node = prefix.ptr;
++						}
++					} else {
++						D_ASSERT(lane.depth < keys[i].len);
++						auto child = node.GetChild(art, keys[i][lane.depth]);
++						lane.node = child.get();
++						lane.done = !child;
++						lane.depth++;
++					}
++				} catch (...) {
++					results[i].error = std::current_exception();
++					lane.done = true;
++				}
++				pending -= lane.done;
++			}
++		}
++	}
++	// end Anybase changes
+ 
+ 	//! LookupInLeaf returns true if the rowid is in the leaf:
+ 	//! 1) If the leaf is an inlined leaf, check if the rowid matches.
+--- before/src/execution/index/fixed_size_buffer.cpp
++++ after/src/execution/index/fixed_size_buffer.cpp
+@@ -70,6 +70,20 @@
+ 		block_manager.MarkBlockAsModified(block_pointer.block_id);
+ 	}
+ }
++
++// start Anybase changes
++BufferHandle FixedSizeBuffer::PinForLookup(const bool dirty_p) {
++	lock_guard<mutex> l(lock);
++	if (!InMemory()) {
++		LoadFromDisk();
++	}
++	if (dirty_p) {
++		dirty = true;
++	}
++	auto resident_block = buffer_handle.GetBlockHandle();
++	return block_manager.buffer_manager.Pin(resident_block);
++}
++// end Anybase changes
+ 
+ void FixedSizeBuffer::Serialize(PartialBlockManager &partial_block_manager, const idx_t available_segments,
+                                 const idx_t segment_size, const idx_t bitmask_offset) {

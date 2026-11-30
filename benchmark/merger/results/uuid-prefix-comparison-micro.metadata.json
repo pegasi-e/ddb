@@ -1,0 +1,7 @@
+{
+  "compiler": "Apple clang version 21.0.0 (clang-2100.1.1.101)\nTarget: arm64-apple-darwin25.6.0\nThread model: posix\nInstalledDir: /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin\n",
+  "command": "c++ -std=c++11 -O3 -DNDEBUG benchmark/merger/prefix_compare_benchmark.cpp -o /private/tmp/merger-prefix-compare",
+  "validation_command": "c++ -std=c++11 -O1 -g -fsanitize=address,undefined benchmark/merger/prefix_compare_benchmark.cpp -o /private/tmp/merger-prefix-compare-sanitized; /private/tmp/merger-prefix-compare-sanitized --validate-only",
+  "notes": "Isolated sequential-buffer comparison, including exact-buffer validation prelude before timing; excludes ART allocator, locking and pointer chasing.",
+  "source_sha256": "37132f141429e77883fdf16d8725d602ebebaf3d03a6adbc4988399b478a5f98"
+}

@@ -1,0 +1,24 @@
+Filters: SQL conflict checks*
+
+[0/1] (0%): SQL conflict checks retain secondary unique and null semantics
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+merger-conflict-before-regression is a Catch v2.13.7 host application.
+Run with -? for options
+
+-------------------------------------------------------------------------------
+SQL conflict checks retain secondary unique and null semantics
+-------------------------------------------------------------------------------
+test/appender/test_merger_conflicts.cpp:70
+...............................................................................
+
+test/appender/test_merger_conflicts.cpp:89: FAILED:
+  REQUIRE( ConflictScalar(con, "SELECT count(*) FROM conflict_target WHERE u IS NULL") == 2 )
+with expansion:
+  1 == 2
+
+
+[1/1] (100%): SQL conflict checks retain secondary unique and null semantics
+===============================================================================
+test cases:  1 |  0 passed | 1 failed
+assertions: 15 | 14 passed | 1 failed
+

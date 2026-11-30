@@ -1,0 +1,7 @@
+Filters: [artdispatch]
+
+[0/1] (0%): ART lookup dispatch preserves node types and terminal node identity
+[1/1] (100%): ART lookup dispatch preserves node types and terminal node identity
+===============================================================================
+All tests passed (1370 assertions in 1 test case)
+

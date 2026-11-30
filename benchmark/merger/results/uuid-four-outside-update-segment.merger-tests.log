@@ -1,0 +1,22 @@
+Filters: [merger]
+
+[0/16] (0%): Unordered Merger grouping preserves full buckets and partial row groups
+[1/16] (6%): Merger duplicate-target checks preserve ordered and sparse inputs
+[2/16] (12%): Merger duplicate-target checks handle transaction-local row IDs
+[3/16] (18%): Conflict recording deduplicates input positions across indexes
+[4/16] (25%): Conflict recording preserves empty and finished manager behavior
+[5/16] (31%): Hit dispatch preserves secondary hits and foreign key null checks
+[6/16] (37%): SQL conflict checks retain secondary unique and null semantics
+[7/16] (43%): Conflict checks choose visible row IDs after delete and reinsertion
+[8/16] (50%): ART prefix comparisons preserve string hits and misses at word boundaries
+[9/16] (56%): ART lookup dispatch preserves node types and terminal node identity
+[10/16] (62%): ART buffer lookup pins survive collisions and unwind before allocator mutation
+[11/16] (68%): Large Merger buffer reuse survives cold indexes rollback and checkpoint
+[12/16] (75%): Large Merger conflict verification reports the first input error after nulls
+[13/16] (81%): Merger reuses update state across global and shuffled local targets
+[14/16] (87%): Merger fetch reuse preserves compressed nullable columns and skipped vectors
+[15/16] (93%): Anybase merger preserves defaults and updates rows across row groups
+[16/16] (100%): Anybase merger preserves defaults and updates rows across row groups
+===============================================================================
+All tests passed (13981 assertions in 16 test cases)
+

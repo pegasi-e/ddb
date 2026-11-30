@@ -1,0 +1,318 @@
+[ 10%] Built target duckdb_zstd
+[ 11%] Built target duckdb_optimizer_compressed_materialization
+[ 11%] Building CXX object src/optimizer/join_order/CMakeFiles/duckdb_optimizer_join_order.dir/ub_duckdb_optimizer_join_order.cpp.o
+[ 11%] Building CXX object src/optimizer/CMakeFiles/duckdb_optimizer.dir/ub_duckdb_optimizer.cpp.o
+[ 11%] Built target duckdb_optimizer_pullup
+[ 11%] Built target duckdb_optimizer_matcher
+[ 13%] Built target duckdb_optimizer_rules
+[ 13%] Building CXX object src/optimizer/pushdown/CMakeFiles/duckdb_optimizer_pushdown.dir/ub_duckdb_optimizer_pushdown.cpp.o
+[ 13%] Built target duckdb_optimizer_statistics_expr
+[ 13%] Building CXX object src/optimizer/statistics/operator/CMakeFiles/duckdb_optimizer_statistics_op.dir/ub_duckdb_optimizer_statistics_op.cpp.o
+[ 13%] Built target duckdb_optimizer_pushdown
+[ 13%] Building CXX object src/planner/CMakeFiles/duckdb_planner.dir/ub_duckdb_planner.cpp.o
+[ 13%] Built target duckdb_optimizer_statistics_op
+[ 13%] Building CXX object src/planner/expression/CMakeFiles/duckdb_planner_expression.dir/ub_duckdb_planner_expression.cpp.o
+[ 13%] Built target duckdb_optimizer_join_order
+[ 13%] Building CXX object src/planner/binder/expression/CMakeFiles/duckdb_bind_expression.dir/ub_duckdb_bind_expression.cpp.o
+[ 13%] Built target duckdb_planner_expression
+[ 14%] Building CXX object src/planner/binder/query_node/CMakeFiles/duckdb_bind_query_node.dir/ub_duckdb_bind_query_node.cpp.o
+[ 14%] Built target duckdb_planner
+[ 14%] Built target duckdb_bind_expression
+[ 14%] Building CXX object src/planner/binder/statement/CMakeFiles/duckdb_bind_statement.dir/ub_duckdb_bind_statement.cpp.o
+[ 14%] Building CXX object src/planner/binder/tableref/CMakeFiles/duckdb_bind_tableref.dir/ub_duckdb_bind_tableref.cpp.o
+[ 14%] Built target duckdb_optimizer
+[ 14%] Building CXX object src/planner/expression_binder/CMakeFiles/duckdb_expression_binders.dir/ub_duckdb_expression_binders.cpp.o
+[ 14%] Built target duckdb_bind_query_node
+[ 15%] Building CXX object src/planner/filter/CMakeFiles/duckdb_planner_filter.dir/ub_duckdb_planner_filter.cpp.o
+[ 15%] Built target duckdb_planner_filter
+[ 15%] Built target duckdb_expression_binders
+[ 15%] Building CXX object src/planner/operator/CMakeFiles/duckdb_planner_operator.dir/ub_duckdb_planner_operator.cpp.o
+[ 15%] Building CXX object src/planner/subquery/CMakeFiles/duckdb_planner_subquery.dir/ub_duckdb_planner_subquery.cpp.o
+[ 15%] Built target duckdb_bind_tableref
+[ 15%] Building CXX object src/parser/CMakeFiles/duckdb_parser.dir/ub_duckdb_parser.cpp.o
+[ 15%] Built target duckdb_bind_statement
+[ 15%] Built target duckdb_constraints
+[ 15%] Building CXX object src/parser/expression/CMakeFiles/duckdb_expression.dir/ub_duckdb_expression.cpp.o
+[ 15%] Built target duckdb_planner_subquery
+[ 15%] Building CXX object src/parser/parsed_data/CMakeFiles/duckdb_parsed_data.dir/ub_duckdb_parsed_data.cpp.o
+[ 15%] Built target duckdb_planner_operator
+[ 15%] Building CXX object src/parser/query_node/CMakeFiles/duckdb_query_node.dir/ub_duckdb_query_node.cpp.o
+[ 15%] Built target duckdb_parser
+[ 15%] Building CXX object src/parser/statement/CMakeFiles/duckdb_statement.dir/ub_duckdb_statement.cpp.o
+[ 15%] Built target duckdb_expression
+[ 17%] Building CXX object src/parser/tableref/CMakeFiles/duckdb_parser_tableref.dir/ub_duckdb_parser_tableref.cpp.o
+[ 17%] Built target duckdb_query_node
+[ 17%] Building CXX object src/parser/transform/constraint/CMakeFiles/duckdb_transformer_constraint.dir/ub_duckdb_transformer_constraint.cpp.o
+[ 17%] Built target duckdb_statement
+[ 17%] Building CXX object src/parser/transform/expression/CMakeFiles/duckdb_transformer_expression.dir/ub_duckdb_transformer_expression.cpp.o
+[ 17%] Built target duckdb_parsed_data
+[ 18%] Building CXX object src/parser/transform/helpers/CMakeFiles/duckdb_transformer_helpers.dir/ub_duckdb_transformer_helpers.cpp.o
+[ 18%] Built target duckdb_transformer_constraint
+[ 18%] Building CXX object src/parser/transform/statement/CMakeFiles/duckdb_transformer_statement.dir/ub_duckdb_transformer_statement.cpp.o
+[ 18%] Built target duckdb_parser_tableref
+[ 18%] Building CXX object src/parser/transform/tableref/CMakeFiles/duckdb_transformer_tableref.dir/ub_duckdb_transformer_tableref.cpp.o
+[ 18%] Built target duckdb_transformer_helpers
+[ 18%] Building CXX object src/function/CMakeFiles/duckdb_function.dir/ub_duckdb_function.cpp.o
+[ 18%] Built target duckdb_transformer_expression
+[ 20%] Built target duckdb_func_aggr
+[ 20%] Built target duckdb_aggr_distr
+[ 20%] Built target duckdb_func_cast
+[ 20%] Built target duckdb_union_cast
+[ 20%] Built target duckdb_variant_cast
+[ 20%] Building CXX object src/function/pragma/CMakeFiles/duckdb_func_pragma.dir/ub_duckdb_func_pragma.cpp.o
+[ 20%] Built target duckdb_transformer_tableref
+[ 20%] Building CXX object src/function/scalar/CMakeFiles/duckdb_func_scalar.dir/ub_duckdb_func_scalar.cpp.o
+[ 20%] Built target duckdb_transformer_statement
+[ 20%] Building CXX object src/function/scalar/compressed_materialization/CMakeFiles/duckdb_func_compressed_materialization.dir/ub_duckdb_func_compressed_materialization.cpp.o
+[ 20%] Built target duckdb_func_pragma
+[ 20%] Built target duckdb_func_date
+[ 20%] Building CXX object src/function/scalar/generic/CMakeFiles/duckdb_func_generic_main.dir/ub_duckdb_func_generic_main.cpp.o
+[ 20%] Built target duckdb_function
+[ 20%] Building CXX object src/function/scalar/list/CMakeFiles/duckdb_func_list_nested.dir/ub_duckdb_func_list_nested.cpp.o
+[ 20%] Built target duckdb_func_scalar
+[ 21%] Built target duckdb_function_map
+[ 21%] Building CXX object src/function/scalar/operator/CMakeFiles/duckdb_func_ops_main.dir/ub_duckdb_func_ops_main.cpp.o
+[ 21%] Built target duckdb_func_generic_main
+[ 23%] Building CXX object src/function/scalar/sequence/CMakeFiles/duckdb_func_seq.dir/ub_duckdb_func_seq.cpp.o
+[ 23%] Built target duckdb_func_compressed_materialization
+[ 23%] Built target duckdb_func_string_main
+[ 23%] Built target duckdb_func_string_regexp
+[ 23%] Building CXX object src/function/scalar/struct/CMakeFiles/duckdb_func_struct_main.dir/ub_duckdb_func_struct_main.cpp.o
+[ 23%] Built target duckdb_func_list_nested
+[ 23%] Built target duckdb_func_variant_main
+[ 23%] Building CXX object src/function/scalar/system/CMakeFiles/duckdb_func_system.dir/ub_duckdb_func_system.cpp.o
+[ 23%] Built target duckdb_func_seq
+[ 24%] Built target duckdb_func_geometry
+[ 26%] Building CXX object src/function/table/CMakeFiles/duckdb_func_table.dir/ub_duckdb_func_table.cpp.o
+[ 26%] Built target duckdb_func_system
+[ 26%] Building CXX object src/function/table/system/CMakeFiles/duckdb_table_func_system.dir/ub_duckdb_table_func_system.cpp.o
+[ 26%] Built target duckdb_func_struct_main
+[ 26%] Building CXX object src/function/table/version/CMakeFiles/duckdb_func_table_version.dir/ub_duckdb_func_table_version.cpp.o
+[ 26%] Built target duckdb_func_table_version
+[ 26%] Built target duckdb_arrow_conversion
+[ 26%] Built target duckdb_func_window
+[ 26%] Built target duckdb_function_variant
+[ 26%] Building CXX object src/catalog/CMakeFiles/duckdb_catalog.dir/ub_duckdb_catalog.cpp.o
+[ 26%] Built target duckdb_func_ops_main
+[ 27%] Building CXX object src/catalog/catalog_entry/CMakeFiles/duckdb_catalog_entries.dir/ub_duckdb_catalog_entries.cpp.o
+[ 27%] Built target duckdb_func_table
+[ 27%] Built target duckdb_catalog_entries_dependency
+[ 27%] Built target duckdb_catalog_default_entries
+[ 27%] Building CXX object src/common/CMakeFiles/duckdb_common.dir/ub_duckdb_common.cpp.o
+[ 27%] Built target duckdb_table_func_system
+[ 28%] Building CXX object src/common/adbc/CMakeFiles/duckdb_adbc.dir/ub_duckdb_adbc.cpp.o
+[ 28%] Built target duckdb_catalog
+[ 28%] Building CXX object src/common/adbc/nanoarrow/CMakeFiles/duckdb_adbc_nanoarrow.dir/ub_duckdb_adbc_nanoarrow.cpp.o
+[ 28%] Built target duckdb_adbc_nanoarrow
+[ 28%] Built target duckdb_common_allocator
+[ 28%] Built target duckdb_common_arrow
+[ 30%] Built target duckdb_common_arrow_appender
+[ 30%] Built target duckdb_common_crypto
+[ 30%] Building CXX object src/common/enums/CMakeFiles/duckdb_common_enums.dir/ub_duckdb_common_enums.cpp.o
+[ 30%] Built target duckdb_catalog_entries
+[ 30%] Built target duckdb_common_exception
+[ 30%] Built target duckdb_adbc
+[ 31%] Building CXX object src/common/multi_file/CMakeFiles/duckdb_common_multi_file.dir/ub_duckdb_common_multi_file.cpp.o
+[ 31%] Building CXX object src/common/operator/CMakeFiles/duckdb_common_operators.dir/ub_duckdb_common_operators.cpp.o
+[ 31%] Built target duckdb_common_enums
+[ 31%] Building CXX object src/common/progress_bar/CMakeFiles/duckdb_progress_bar.dir/ub_duckdb_progress_bar.cpp.o
+[ 31%] Built target duckdb_progress_bar
+[ 31%] Building CXX object src/common/tree_renderer/CMakeFiles/duckdb_common_tree_renderer.dir/ub_duckdb_common_tree_renderer.cpp.o
+[ 31%] Built target duckdb_common_multi_file
+[ 31%] Built target duckdb_row_operations
+[ 31%] Building CXX object src/common/serializer/CMakeFiles/duckdb_common_serializer.dir/ub_duckdb_common_serializer.cpp.o
+[ 31%] Built target duckdb_common_operators
+[ 33%] Built target duckdb_sort
+[ 33%] Building CXX object src/common/types/CMakeFiles/duckdb_common_types.dir/ub_duckdb_common_types.cpp.o
+[ 33%] Built target duckdb_common_serializer
+[ 33%] Building CXX object src/common/types/column/CMakeFiles/duckdb_common_types_column.dir/ub_duckdb_common_types_column.cpp.o
+[ 33%] Built target duckdb_common_tree_renderer
+[ 34%] Building CXX object src/common/types/row/CMakeFiles/duckdb_common_types_row.dir/ub_duckdb_common_types_row.cpp.o
+[ 34%] Built target duckdb_common
+[ 34%] Built target duckdb_common_variant
+[ 34%] Built target duckdb_value_operations
+[ 37%] Built target duckdb_vector_operations
+[ 37%] Building CXX object src/logging/CMakeFiles/duckdb_logging.dir/ub_duckdb_logging.cpp.o
+[ 37%] Built target duckdb_common_types_column
+[ 37%] Building CXX object src/execution/CMakeFiles/duckdb_execution.dir/ub_duckdb_execution.cpp.o
+[ 37%] Built target duckdb_common_types_row
+[ 37%] Built target duckdb_expression_executor
+[ 37%] Built target duckdb_nested_loop_join
+[ 37%] Building CXX object src/execution/operator/aggregate/CMakeFiles/duckdb_operator_aggregate.dir/ub_duckdb_operator_aggregate.cpp.o
+[ 37%] Built target duckdb_logging
+[ 37%] Building CXX object src/execution/operator/csv_scanner/buffer_manager/CMakeFiles/duckdb_csv_buffer_manager.dir/ub_duckdb_csv_buffer_manager.cpp.o
+[ 37%] Built target duckdb_execution
+[ 37%] Building CXX object src/execution/operator/csv_scanner/encode/CMakeFiles/duckdb_csv_encode.dir/ub_duckdb_csv_encode.cpp.o
+[ 37%] Built target duckdb_csv_buffer_manager
+[ 39%] Building CXX object src/execution/operator/csv_scanner/scanner/CMakeFiles/duckdb_csv_scanner.dir/ub_duckdb_csv_scanner.cpp.o
+[ 39%] Built target duckdb_common_types
+[ 39%] Building CXX object src/execution/operator/csv_scanner/sniffer/CMakeFiles/duckdb_csv_sniffer.dir/ub_duckdb_csv_sniffer.cpp.o
+[ 39%] Built target duckdb_operator_aggregate
+[ 39%] Building CXX object src/execution/operator/csv_scanner/state_machine/CMakeFiles/duckdb_csv_state_machine.dir/ub_duckdb_csv_state_machine.cpp.o
+[ 39%] Built target duckdb_csv_encode
+[ 39%] Building CXX object src/execution/operator/csv_scanner/table_function/CMakeFiles/duckdb_operator_csv_table_function.dir/ub_duckdb_operator_csv_table_function.cpp.o
+[ 39%] Built target duckdb_csv_state_machine
+[ 39%] Building CXX object src/execution/operator/csv_scanner/util/CMakeFiles/duckdb_csv_util.dir/ub_duckdb_csv_util.cpp.o
+[ 39%] Built target duckdb_csv_scanner
+[ 40%] Built target duckdb_operator_filter
+[ 40%] Building CXX object src/execution/operator/helper/CMakeFiles/duckdb_operator_helper.dir/ub_duckdb_operator_helper.cpp.o
+[ 40%] Built target duckdb_csv_sniffer
+[ 40%] Building CXX object src/execution/operator/join/CMakeFiles/duckdb_operator_join.dir/ub_duckdb_operator_join.cpp.o
+[ 40%] Built target duckdb_operator_csv_table_function
+[ 40%] Building CXX object src/execution/operator/order/CMakeFiles/duckdb_operator_order.dir/ub_duckdb_operator_order.cpp.o
+[ 40%] Built target duckdb_csv_util
+[ 40%] Building CXX object src/execution/operator/persistent/CMakeFiles/duckdb_operator_persistent.dir/ub_duckdb_operator_persistent.cpp.o
+[ 40%] Built target duckdb_operator_order
+[ 42%] Built target duckdb_operator_projection
+[ 42%] Building CXX object src/execution/operator/scan/CMakeFiles/duckdb_operator_scan.dir/ub_duckdb_operator_scan.cpp.o
+[ 42%] Built target duckdb_operator_helper
+[ 42%] Building CXX object src/execution/operator/schema/CMakeFiles/duckdb_operator_schema.dir/ub_duckdb_operator_schema.cpp.o
+[ 42%] Built target duckdb_operator_scan
+[ 42%] Built target duckdb_operator_set
+[ 42%] Building CXX object src/execution/physical_plan/CMakeFiles/duckdb_physical_plan.dir/ub_duckdb_physical_plan.cpp.o
+[ 42%] Built target duckdb_operator_schema
+[ 43%] Building CXX object src/execution/index/CMakeFiles/duckdb_execution_index.dir/ub_duckdb_execution_index.cpp.o
+[ 43%] Built target duckdb_operator_join
+[ 43%] Building CXX object src/execution/index/art/CMakeFiles/duckdb_execution_index_art.dir/ub_duckdb_execution_index_art.cpp.o
+[ 43%] Built target duckdb_operator_persistent
+[ 43%] Built target duckdb_sample
+[ 43%] Building CXX object src/main/CMakeFiles/duckdb_main.dir/ub_duckdb_main.cpp.o
+[ 43%] Built target duckdb_execution_index
+[ 43%] Building CXX object src/main/capi/CMakeFiles/duckdb_main_capi.dir/ub_duckdb_main_capi.cpp.o
+[ 43%] Built target duckdb_execution_index_art
+[ 43%] Building CXX object src/main/capi/cast/CMakeFiles/duckdb_main_capi_cast.dir/ub_duckdb_main_capi_cast.cpp.o
+[ 43%] Built target duckdb_physical_plan
+[ 43%] Building CXX object src/main/extension/CMakeFiles/duckdb_main_extension.dir/extension_alias.cpp.o
+[ 43%] Built target duckdb_main_capi_cast
+[ 44%] Building CXX object src/main/extension/CMakeFiles/duckdb_main_extension.dir/extension_helper.cpp.o
+[ 44%] Building CXX object src/main/extension/CMakeFiles/duckdb_main_extension.dir/extension_install.cpp.o
+[ 44%] Built target duckdb_main_capi
+[ 44%] Building CXX object src/main/http/CMakeFiles/duckdb_common_http.dir/ub_duckdb_common_http.cpp.o
+[ 44%] Building CXX object src/main/extension/CMakeFiles/duckdb_main_extension.dir/extension_load.cpp.o
+[ 44%] Building CXX object src/main/extension/CMakeFiles/duckdb_main_extension.dir/extension_loader.cpp.o
+[ 44%] Building CXX object src/main/relation/CMakeFiles/duckdb_main_relation.dir/ub_duckdb_main_relation.cpp.o
+[ 44%] Built target duckdb_common_http
+[ 44%] Built target duckdb_main_extension
+[ 46%] Building CXX object src/main/settings/CMakeFiles/duckdb_main_settings.dir/ub_duckdb_main_settings.cpp.o
+[ 46%] Building CXX object src/main/secret/CMakeFiles/duckdb_main_secret.dir/ub_duckdb_main_secret.cpp.o
+[ 46%] Built target duckdb_main
+[ 47%] Built target duckdb_main_buffered_data
+[ 47%] Built target duckdb_main_chunk_scan_state
+[ 47%] Building CXX object src/parallel/CMakeFiles/duckdb_parallel.dir/ub_duckdb_parallel.cpp.o
+[ 47%] Built target duckdb_main_settings
+[ 47%] Building CXX object src/storage/CMakeFiles/duckdb_storage.dir/ub_duckdb_storage.cpp.o
+[ 47%] Built target duckdb_main_secret
+[ 47%] Building CXX object src/storage/buffer/CMakeFiles/duckdb_storage_buffer.dir/ub_duckdb_storage_buffer.cpp.o
+[ 47%] Built target duckdb_main_relation
+[ 49%] Building CXX object src/storage/checkpoint/CMakeFiles/duckdb_storage_checkpoint.dir/ub_duckdb_storage_checkpoint.cpp.o
+[ 49%] Built target duckdb_parallel
+[ 49%] Building CXX object src/storage/compression/CMakeFiles/duckdb_storage_compression.dir/ub_duckdb_storage_compression.cpp.o
+[ 49%] Built target duckdb_storage_buffer
+[ 49%] Building CXX object src/storage/compression/chimp/CMakeFiles/duckdb_storage_compression_chimp.dir/ub_duckdb_storage_compression_chimp.cpp.o
+[ 49%] Built target duckdb_storage_checkpoint
+[ 49%] Building CXX object src/storage/compression/alp/CMakeFiles/duckdb_storage_compression_alp.dir/ub_duckdb_storage_compression_alp.cpp.o
+[ 49%] Built target duckdb_storage_compression_chimp
+[ 50%] Building CXX object src/storage/compression/roaring/CMakeFiles/duckdb_storage_compression_roaring.dir/ub_duckdb_storage_compression_roaring.cpp.o
+[ 50%] Built target duckdb_storage_compression_alp
+[ 50%] Building CXX object src/storage/compression/dictionary/CMakeFiles/duckdb_storage_compression_dictionary.dir/ub_duckdb_storage_compression_dictionary.cpp.o
+[ 50%] Built target duckdb_storage_compression_roaring
+[ 50%] Building CXX object src/storage/compression/dict_fsst/CMakeFiles/duckdb_storage_compression_dict_fsst.dir/ub_duckdb_storage_compression_dict_fsst.cpp.o
+[ 50%] Built target duckdb_storage_compression_dictionary
+[ 50%] Built target duckdb_storage_metadata
+[ 50%] Building CXX object src/storage/serialization/CMakeFiles/duckdb_storage_serialization.dir/ub_duckdb_storage_serialization.cpp.o
+[ 50%] Built target duckdb_storage
+[ 50%] Building CXX object src/storage/statistics/CMakeFiles/duckdb_storage_statistics.dir/ub_duckdb_storage_statistics.cpp.o
+[ 50%] Built target duckdb_storage_compression
+[ 50%] Building CXX object src/storage/table/CMakeFiles/duckdb_storage_table.dir/ub_duckdb_storage_table.cpp.o
+[ 50%] Built target duckdb_storage_compression_dict_fsst
+[ 52%] Building CXX object src/storage/table/variant/CMakeFiles/duckdb_storage_table_variant.dir/ub_duckdb_storage_table_variant.cpp.o
+[ 52%] Built target duckdb_storage_table_variant
+[ 52%] Building CXX object src/transaction/CMakeFiles/duckdb_transaction.dir/ub_duckdb_transaction.cpp.o
+[ 52%] Built target duckdb_storage_statistics
+[ 52%] Building CXX object src/verification/CMakeFiles/duckdb_verification.dir/prepared_statement_verifier.cpp.o
+[ 52%] Building CXX object src/verification/CMakeFiles/duckdb_verification.dir/deserialized_statement_verifier.cpp.o
+[ 52%] Built target duckdb_transaction
+[ 53%] Built target duckdb_fastpforlib
+[ 53%] Built target duckdb_fmt
+[ 53%] Built target duckdb_fsst
+[ 55%] Built target duckdb_hyperloglog
+[ 55%] Built target duckdb_storage_serialization
+[ 57%] Built target duckdb_pg_query
+[ 59%] Built target duckdb_miniz
+[ 65%] Built target duckdb_mbedtls
+[ 65%] Built target duckdb_skiplistlib
+[ 72%] Built target duckdb_re2
+[ 73%] Built target duckdb_utf8proc
+[ 73%] Built target duckdb_yyjson
+[ 73%] Built target duckdb_core_functions_algebraic
+[ 73%] Building CXX object extension/core_functions/aggregate/distributive/CMakeFiles/duckdb_core_functions_distributive.dir/ub_duckdb_core_functions_distributive.cpp.o
+[ 73%] Building CXX object extension/core_functions/aggregate/holistic/CMakeFiles/duckdb_core_functions_holistic.dir/ub_duckdb_core_functions_holistic.cpp.o
+[ 76%] Built target duckdb_verification
+[ 76%] Building CXX object extension/core_functions/aggregate/nested/CMakeFiles/duckdb_core_functions_nested.dir/ub_duckdb_core_functions_nested.cpp.o
+[ 76%] Built target duckdb_storage_table
+[ 76%] Built target duckdb_core_functions_regression
+[ 76%] Building CXX object extension/core_functions/scalar/array/CMakeFiles/duckdb_core_functions_array.dir/ub_duckdb_core_functions_array.cpp.o
+[ 76%] Built target duckdb_core_functions_nested
+[ 78%] Built target duckdb_core_functions_bit
+[ 78%] Built target duckdb_core_functions_blob
+[ 78%] Building CXX object extension/core_functions/scalar/date/CMakeFiles/duckdb_core_functions_date.dir/ub_duckdb_core_functions_date.cpp.o
+[ 78%] Built target duckdb_core_functions_array
+[ 78%] Built target duckdb_core_functions_debug
+[ 79%] Built target duckdb_core_functions_enum
+[ 79%] Building CXX object extension/core_functions/scalar/generic/CMakeFiles/duckdb_core_functions_generic.dir/ub_duckdb_core_functions_generic.cpp.o
+[ 79%] Built target duckdb_core_functions_generic
+[ 79%] Building CXX object extension/core_functions/scalar/list/CMakeFiles/duckdb_core_functions_list.dir/ub_duckdb_core_functions_list.cpp.o
+[ 79%] Built target duckdb_core_functions_list
+[ 79%] Building CXX object extension/core_functions/scalar/map/CMakeFiles/duckdb_core_functions_map.dir/ub_duckdb_core_functions_map.cpp.o
+[ 79%] Built target duckdb_core_functions_holistic
+[ 81%] Built target duckdb_core_functions_math
+[ 81%] Built target duckdb_core_functions_operators
+[ 81%] Built target duckdb_core_functions_random
+[ 82%] Built target duckdb_core_functions_string
+[ 82%] Building CXX object extension/core_functions/scalar/struct/CMakeFiles/duckdb_core_functions_struct.dir/ub_duckdb_core_functions_struct.cpp.o
+[ 82%] Built target duckdb_core_functions_distributive
+[ 82%] Building CXX object extension/core_functions/scalar/union/CMakeFiles/duckdb_core_functions_union.dir/ub_duckdb_core_functions_union.cpp.o
+[ 82%] Built target duckdb_core_functions_struct
+[ 82%] Building CXX object extension/parquet/decoder/CMakeFiles/duckdb_parquet_decoders.dir/ub_duckdb_parquet_decoders.cpp.o
+[ 82%] Built target duckdb_core_functions_map
+[ 84%] Building CXX object extension/parquet/reader/CMakeFiles/duckdb_parquet_readers.dir/ub_duckdb_parquet_readers.cpp.o
+[ 84%] Built target duckdb_core_functions_union
+[ 84%] Building CXX object extension/parquet/reader/variant/CMakeFiles/duckdb_parquet_reader_variant.dir/ub_duckdb_parquet_reader_variant.cpp.o
+[ 84%] Built target duckdb_core_functions_date
+[ 84%] Building CXX object extension/parquet/writer/CMakeFiles/duckdb_parquet_writers.dir/ub_duckdb_parquet_writers.cpp.o
+[ 84%] Built target duckdb_parquet_decoders
+[ 84%] Building CXX object extension/parquet/writer/variant/CMakeFiles/duckdb_parquet_writer_variant.dir/ub_duckdb_parquet_writer_variant.cpp.o
+[ 84%] Built target duckdb_parquet_readers
+[ 84%] Building CXX object extension/CMakeFiles/duckdb_generated_extension_loader.dir/__/codegen/src/generated_extension_loader.cpp.o
+[ 84%] Built target duckdb_parquet_reader_variant
+[ 84%] Linking CXX static library libduckdb_static.a
+[ 84%] Built target duckdb_static
+[ 84%] Building CXX object extension/core_functions/CMakeFiles/core_functions_extension.dir/core_functions_extension.cpp.o
+[ 84%] Built target duckdb_parquet_writers
+[ 84%] Building CXX object extension/core_functions/CMakeFiles/core_functions_extension.dir/function_list.cpp.o
+[ 84%] Linking CXX static library libduckdb_generated_extension_loader.a
+[ 84%] Built target duckdb_generated_extension_loader
+[ 84%] Building CXX object extension/core_functions/CMakeFiles/core_functions_extension.dir/lambda_functions.cpp.o
+[ 84%] Built target duckdb_parquet_writer_variant
+[ 84%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/column_reader.cpp.o
+[ 84%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/column_writer.cpp.o
+[ 85%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_crypto.cpp.o
+[ 85%] Linking CXX static library libcore_functions_extension.a
+[ 85%] Built target core_functions_extension
+[ 85%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_extension.cpp.o
+[ 85%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_file_metadata_cache.cpp.o
+[ 85%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_float16.cpp.o
+[ 85%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_multi_file_info.cpp.o
+[ 86%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_metadata.cpp.o
+[ 86%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_reader.cpp.o
+[ 86%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_statistics.cpp.o
+[ 86%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_timestamp.cpp.o
+[ 88%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_writer.cpp.o
+[ 88%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_column_schema.cpp.o
+[ 88%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/parquet_geometry.cpp.o
+[ 88%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/serialize_parquet.cpp.o
+[ 89%] Building CXX object extension/parquet/CMakeFiles/parquet_extension.dir/zstd_file_system.cpp.o
+[ 89%] Linking CXX static library libparquet_extension.a
+[100%] Built target parquet_extension
+[100%] Linking CXX shared library libduckdb.dylib
+[100%] Built target duckdb

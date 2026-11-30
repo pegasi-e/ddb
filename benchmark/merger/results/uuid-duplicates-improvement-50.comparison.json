@@ -1,0 +1,60 @@
+{
+  "control_append_ms": {
+    "before": {
+      "mean": 568.85700492,
+      "median": 563.9524785,
+      "min": 538.098708,
+      "max": 710.804708,
+      "p90": 580.7935249999999,
+      "p95": 598.7404938999999,
+      "p99": 670.8230354999998
+    },
+    "after": {
+      "mean": 520.4912117,
+      "median": 514.947896,
+      "min": 488.889042,
+      "max": 599.321375,
+      "p90": 545.7518919,
+      "p95": 552.6779248500001,
+      "p99": 578.81311933
+    },
+    "median_reduction_percent": 8.689487921099715
+  },
+  "duplicate_check_ms": {
+    "before": {
+      "mean": 60.98191492,
+      "median": 58.565042000000005,
+      "min": 51.526291,
+      "max": 100.347583,
+      "p90": 71.2999833,
+      "p95": 83.97904184999996,
+      "p99": 100.18073849
+    },
+    "after": {
+      "mean": 1.06967748,
+      "median": 1.016604,
+      "min": 1.010042,
+      "max": 2.140458,
+      "p90": 1.07075,
+      "p95": 1.1088295,
+      "p99": 2.07473675
+    },
+    "mean_reduction_percent": 98.24591031389672
+  },
+  "scope": "Only CheckForDuplicateTargets and its stale TODO comment changed in engine sources. ART unchanged.",
+  "tests": {
+    "merger": {
+      "assertions": 236,
+      "cases": 8,
+      "passed": true
+    },
+    "existing_sql": {
+      "assertions": 146,
+      "cases": 7,
+      "passed": true
+    }
+  },
+  "test_source_sha256": {
+    "test/appender/test_merger_grouping.cpp": "9c3741ccfce6b81507be42d71338a3dd13b8a7d8db05433ff704ebb16c94043f"
+  }
+}

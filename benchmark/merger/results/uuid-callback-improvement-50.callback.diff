@@ -1,0 +1,45 @@
+--- before/src/common/types/conflict_manager.cpp
++++ after/src/common/types/conflict_manager.cpp
+@@ -41,7 +41,9 @@
+ 	}
+ }
+ 
+-bool ConflictManager::AddHit(const idx_t index_in_chunk, const std::function<void()> &callback) {
++// start Anybase changes
++template <class CALLBACK>
++bool ConflictManager::AddHitInternal(const idx_t index_in_chunk, const CALLBACK &callback) {
+ 	D_ASSERT(index_in_chunk < chunk_size);
+ 	if (ShouldThrow(index_in_chunk)) {
+ 		return true;
+@@ -66,12 +68,13 @@
+ }
+ 
+ bool ConflictManager::AddHit(const idx_t index_in_chunk, const row_t row_id) {
+-	return AddHit(index_in_chunk, [&]() { AddRowId(index_in_chunk, row_id); });
++	return AddHitInternal(index_in_chunk, [&]() { AddRowId(index_in_chunk, row_id); });
+ }
+ 
+ bool ConflictManager::AddSecondHit(const idx_t index_in_chunk, const row_t row_id) {
+-	return AddHit(index_in_chunk, [&]() { AddSecondRowId(index_in_chunk, row_id); });
++	return AddHitInternal(index_in_chunk, [&]() { AddSecondRowId(index_in_chunk, row_id); });
+ }
++// end Anybase changes
+ 
+ bool ConflictManager::AddNull(const idx_t index_in_chunk) {
+ 	D_ASSERT(index_in_chunk < chunk_size);
+--- before/src/include/duckdb/common/types/conflict_manager.hpp
++++ after/src/include/duckdb/common/types/conflict_manager.hpp
+@@ -195,8 +195,11 @@
+ private:
+ 	//! Returns true, if we register a conflict for the lookup type.
+ 	bool IsConflict(LookupResultType type);
+-	//! Adds a hit to the conflicts.
+-	bool AddHit(const idx_t index_in_chunk, const std::function<void()> &callback);
++	// start Anybase changes
++	//! Keep per-hit callbacks concrete to avoid allocating a std::function wrapper.
++	template <class CALLBACK>
++	bool AddHitInternal(const idx_t index_in_chunk, const CALLBACK &callback);
++	// end Anybase changes
+ 	//! Determine visible row ID for each index with two possible row IDs.
+ 	void Finalize(const std::function<bool(const row_t row_id)> &callback);
+ 	//! Tests existing primary conflict flags without allocating on a miss.

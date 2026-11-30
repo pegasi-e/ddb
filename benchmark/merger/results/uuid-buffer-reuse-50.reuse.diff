@@ -1,0 +1,118 @@
+--- before/src/include/duckdb/execution/index/fixed_size_allocator.hpp
++++ after/src/include/duckdb/execution/index/fixed_size_allocator.hpp
+@@ -26,6 +26,57 @@
+ //! It is also possible to directly request a C++ pointer to the underlying segment of an index pointer.
+ class FixedSizeAllocator {
+ public:
++	// start Anybase changes
++	//! A bounded lookup-only cache. Requires exclusive ART access and no allocator mutation.
++	//! Its independent pins outlive every returned address and are released before the ART lock.
++	class LookupCache {
++	public:
++		LookupCache() = default;
++		~LookupCache() {
++			if (owner) owner->lookup_cache = nullptr;
++		}
++		LookupCache(const LookupCache &) = delete;
++		LookupCache &operator=(const LookupCache &) = delete;
++		void Bind(FixedSizeAllocator &allocator) {
++			D_ASSERT(!owner && !allocator.lookup_cache);
++			if (allocator.buffers.empty()) return;
++			idx_t capacity = 1;
++			while (capacity < allocator.buffers.size() && capacity < 256) capacity *= 2;
++			entries.resize(capacity);
++			owner = &allocator;
++			owner->lookup_cache = this;
++		}
++		data_ptr_t Resolve(const idx_t buffer_id, const bool dirty) {
++			auto &entry = entries[buffer_id & (entries.size() - 1)];
++			if (entry.id != buffer_id) {
++				auto it = owner->buffers.find(buffer_id);
++				D_ASSERT(it != owner->buffers.end());
++				auto &buffer = *it->second;
++				entry.pin = buffer.PinForLookup(dirty);
++				entry.base = entry.pin.Ptr();
++				entry.buffer = &buffer;
++				entry.dirty = dirty;
++				entry.id = buffer_id;
++			} else if (dirty && !entry.dirty) {
++				entry.pin = entry.buffer->PinForLookup(true);
++				entry.base = entry.pin.Ptr();
++				entry.dirty = true;
++			}
++			return entry.base;
++		}
++	private:
++		struct Entry {
++			idx_t id = NumericLimits<idx_t>::Maximum();
++			BufferHandle pin;
++			data_ptr_t base = nullptr;
++			FixedSizeBuffer *buffer = nullptr;
++			bool dirty = false;
++		};
++		FixedSizeAllocator *owner = nullptr;
++		unsafe_vector<Entry> entries;
++	};
++	// end Anybase changes
++
+ 	//! We can vacuum 10% or more of the total in-memory footprint
+ 	static constexpr uint8_t VACUUM_THRESHOLD = 10;
+ 
+@@ -69,6 +120,11 @@
+ 	inline data_ptr_t Get(const IndexPointer ptr, const bool dirty = true) {
+ 		D_ASSERT(ptr.GetOffset() < available_segments_per_buffer);
+ 		RecordARTBufferAccess(this, ptr.GetBufferId(), dirty);
++		// start Anybase changes
++		if (lookup_cache) {
++			return lookup_cache->Resolve(ptr.GetBufferId(), dirty) + ptr.GetOffset() * segment_size + bitmask_offset;
++		}
++		// end Anybase changes
+ 
+ 		auto buffer_it = buffers.find(ptr.GetBufferId());
+ 		D_ASSERT(buffer_it != buffers.end());
+@@ -187,6 +243,9 @@
+ 
+ 	//! Buffers containing the segments.
+ 	unordered_map<idx_t, unique_ptr<FixedSizeBuffer>> buffers;
++	// start Anybase changes
++	LookupCache *lookup_cache = nullptr;
++	// end Anybase changes
+ 	//! Buffers with free space.
+ 	unordered_set<idx_t> buffers_with_free_space;
+ 	//! Caches the next buffer to be filled up.
+--- before/src/include/duckdb/execution/index/fixed_size_buffer.hpp
++++ after/src/include/duckdb/execution/index/fixed_size_buffer.hpp
+@@ -51,6 +51,11 @@
+ 	~FixedSizeBuffer();
+ 
+ private:
++	// start Anybase changes
++	//! Return an independent pin of the current resident bytes, preserving dirty-access semantics.
++	BufferHandle PinForLookup(const bool dirty_p);
++	// end Anybase changes
++
+ 	//! Returns a pointer to the buffer in memory, and calls Deserialize, if the buffer is not in memory.
+ 	//! DEPRECATED. Use segment handles.
+ 	data_ptr_t GetDeprecated(const bool dirty_p = true) {
+--- before/src/execution/index/art/art.cpp
++++ after/src/execution/index/art/art.cpp
+@@ -954,6 +954,19 @@
+ 			buffer_profile.Register(i, (*allocators)[i].get());
+ 		}
+ 	}
++	// start Anybase changes
++	// Confined to the custom Merger's large-batch verification while holding this ART's lock.
++	array<FixedSizeAllocator::LookupCache, ALLOCATOR_COUNT> lookup_caches;
++	static const bool reuse_buffers = []() {
++		auto value = std::getenv("DUCKDB_ART_BUFFER_CACHE");
++		return !value || std::strcmp(value, "0") != 0;
++	}();
++	if (reuse_buffers && allow_non_standard_vector_size && owns_data && chunk.size() > STANDARD_VECTOR_SIZE) {
++		for (idx_t i = 0; i < allocators->size(); i++) {
++			lookup_caches[i].Bind(*(*allocators)[i]);
++		}
++	}
++	// end Anybase changes
+ 	optional_idx conflict_idx;
+ 	for (idx_t i = 0; !conflict_idx.IsValid() && i < chunk.size(); i++) {
+ 		if (keys[i].Empty()) {

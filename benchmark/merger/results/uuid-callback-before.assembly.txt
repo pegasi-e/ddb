@@ -1,0 +1,224 @@
+
+build/release/src/libduckdb.dylib:	file format mach-o arm64
+
+Disassembly of section __TEXT,__text:
+
+0000000000a02e6c <duckdb::ConflictManager::AddHit(unsigned long long, std::__1::function<void ()> const&)>:
+  a02e6c: a9bf7bfd     	stp	x29, x30, [sp, #-0x10]!
+  a02e70: 910003fd     	mov	x29, sp
+  a02e74: 39406008     	ldrb	w8, [x0, #0x18]
+  a02e78: 34000148     	cbz	w8, 0xa02ea0 <duckdb::ConflictManager::AddHit(unsigned long long, std::__1::function<void ()> const&)+0x34>
+  a02e7c: f9404409     	ldr	x9, [x0, #0x88]
+  a02e80: b4000249     	cbz	x9, 0xa02ec8 <duckdb::ConflictManager::AddHit(unsigned long long, std::__1::function<void ()> const&)+0x5c>
+  a02e84: f9405409     	ldr	x9, [x0, #0xa8]
+  a02e88: b4000089     	cbz	x9, 0xa02e98 <duckdb::ConflictManager::AddHit(unsigned long long, std::__1::function<void ()> const&)+0x2c>
+  a02e8c: 38616929     	ldrb	w9, [x9, x1]
+  a02e90: 7100053f     	cmp	w9, #0x1
+  a02e94: 540001a1     	b.ne	0xa02ec8 <duckdb::ConflictManager::AddHit(unsigned long long, std::__1::function<void ()> const&)+0x5c>
+  a02e98: 7100051f     	cmp	w8, #0x1
+  a02e9c: 54000100     	b.eq	0xa02ebc <duckdb::ConflictManager::AddHit(unsigned long long, std::__1::function<void ()> const&)+0x50>
+  a02ea0: 3941e008     	ldrb	w8, [x0, #0x78]
+  a02ea4: 370000c8     	tbnz	w8, #0x0, 0xa02ebc <duckdb::ConflictManager::AddHit(unsigned long long, std::__1::function<void ()> const&)+0x50>
+  a02ea8: f9400c40     	ldr	x0, [x2, #0x18]
+  a02eac: b4000140     	cbz	x0, 0xa02ed4 <duckdb::ConflictManager::AddHit(unsigned long long, std::__1::function<void ()> const&)+0x68>
+  a02eb0: f9400008     	ldr	x8, [x0]
+  a02eb4: f9401908     	ldr	x8, [x8, #0x30]
+  a02eb8: d63f0100     	blr	x8
+  a02ebc: 52800000     	mov	w0, #0x0                ; =0
+  a02ec0: a8c17bfd     	ldp	x29, x30, [sp], #0x10
+  a02ec4: d65f03c0     	ret
+  a02ec8: 52800020     	mov	w0, #0x1                ; =1
+  a02ecc: a8c17bfd     	ldp	x29, x30, [sp], #0x10
+  a02ed0: d65f03c0     	ret
+  a02ed4: 97d870b7     	bl	0x1f1b0 <std::__1::__throw_bad_function_call[abi:nqe210106]()>
+
+0000000000a02ed8 <duckdb::ConflictManager::ShouldThrow(unsigned long long) const>:
+  a02ed8: 39406008     	ldrb	w8, [x0, #0x18]
+  a02edc: 34000148     	cbz	w8, 0xa02f04 <duckdb::ConflictManager::ShouldThrow(unsigned long long) const+0x2c>
+  a02ee0: f9404408     	ldr	x8, [x0, #0x88]
+  a02ee4: b40000e8     	cbz	x8, 0xa02f00 <duckdb::ConflictManager::ShouldThrow(unsigned long long) const+0x28>
+  a02ee8: f9405408     	ldr	x8, [x0, #0xa8]
+  a02eec: b40000c8     	cbz	x8, 0xa02f04 <duckdb::ConflictManager::ShouldThrow(unsigned long long) const+0x2c>
+  a02ef0: 38616908     	ldrb	w8, [x8, x1]
+  a02ef4: 52000108     	eor	w8, w8, #0x1
+  a02ef8: 12000100     	and	w0, w8, #0x1
+  a02efc: d65f03c0     	ret
+  a02f00: 52800028     	mov	w8, #0x1                ; =1
+  a02f04: 12000100     	and	w0, w8, #0x1
+  a02f08: d65f03c0     	ret
+
+0000000000a02f0c <duckdb::ConflictManager::AddHit(unsigned long long, long long)>:
+  a02f0c: d10103ff     	sub	sp, sp, #0x40
+  a02f10: a90157f6     	stp	x22, x21, [sp, #0x10]
+  a02f14: a9024ff4     	stp	x20, x19, [sp, #0x20]
+  a02f18: a9037bfd     	stp	x29, x30, [sp, #0x30]
+  a02f1c: 9100c3fd     	add	x29, sp, #0x30
+  a02f20: aa0203f4     	mov	x20, x2
+  a02f24: aa0103f5     	mov	x21, x1
+  a02f28: aa0003f6     	mov	x22, x0
+  a02f2c: a90007e2     	stp	x2, x1, [sp]
+  a02f30: 52800400     	mov	w0, #0x20               ; =32
+  a02f34: 9445cb07     	bl	0x1b75b50 <_write+0x1b75b50>
+  a02f38: aa0003f3     	mov	x19, x0
+  a02f3c: b000aca8     	adrp	x8, 0x1f97000 <typeinfo for std::__1::__shared_ptr_emplace<duckdb::StringHeap, std::__1::allocator<duckdb::StringHeap>>+0x10>
+  a02f40: 91176108     	add	x8, x8, #0x5d8
+  a02f44: a9005808     	stp	x8, x22, [x0]
+  a02f48: 910023e8     	add	x8, sp, #0x8
+  a02f4c: 910003e9     	mov	x9, sp
+  a02f50: a9012408     	stp	x8, x9, [x0, #0x10]
+  a02f54: 394062c8     	ldrb	w8, [x22, #0x18]
+  a02f58: 34000148     	cbz	w8, 0xa02f80 <duckdb::ConflictManager::AddHit(unsigned long long, long long)+0x74>
+  a02f5c: f94046c9     	ldr	x9, [x22, #0x88]
+  a02f60: b40001c9     	cbz	x9, 0xa02f98 <duckdb::ConflictManager::AddHit(unsigned long long, long long)+0x8c>
+  a02f64: f94056c9     	ldr	x9, [x22, #0xa8]
+  a02f68: b4000089     	cbz	x9, 0xa02f78 <duckdb::ConflictManager::AddHit(unsigned long long, long long)+0x6c>
+  a02f6c: 38756929     	ldrb	w9, [x9, x21]
+  a02f70: 7100053f     	cmp	w9, #0x1
+  a02f74: 54000121     	b.ne	0xa02f98 <duckdb::ConflictManager::AddHit(unsigned long long, long long)+0x8c>
+  a02f78: 7100051f     	cmp	w8, #0x1
+  a02f7c: 54000060     	b.eq	0xa02f88 <duckdb::ConflictManager::AddHit(unsigned long long, long long)+0x7c>
+  a02f80: 3941e2c8     	ldrb	w8, [x22, #0x78]
+  a02f84: 36000128     	tbz	w8, #0x0, 0xa02fa8 <duckdb::ConflictManager::AddHit(unsigned long long, long long)+0x9c>
+  a02f88: 52800014     	mov	w20, #0x0               ; =0
+  a02f8c: b000aca8     	adrp	x8, 0x1f97000 <typeinfo for std::__1::__shared_ptr_emplace<duckdb::StringHeap, std::__1::allocator<duckdb::StringHeap>>+0x10>
+  a02f90: 91176108     	add	x8, x8, #0x5d8
+  a02f94: 14000023     	b	0xa03020 <duckdb::ConflictManager::AddHit(unsigned long long, long long)+0x114>
+  a02f98: 52800034     	mov	w20, #0x1               ; =1
+  a02f9c: b000aca8     	adrp	x8, 0x1f97000 <typeinfo for std::__1::__shared_ptr_emplace<duckdb::StringHeap, std::__1::allocator<duckdb::StringHeap>>+0x10>
+  a02fa0: 91176108     	add	x8, x8, #0x5d8
+  a02fa4: 1400001f     	b	0xa03020 <duckdb::ConflictManager::AddHit(unsigned long long, long long)+0x114>
+  a02fa8: aa1603e0     	mov	x0, x22
+  a02fac: d2800001     	mov	x1, #0x0                ; =0
+  a02fb0: 9400012e     	bl	0xa03468 <duckdb::ConflictManager::GetConflictData(unsigned long long)>
+  a02fb4: aa0003f6     	mov	x22, x0
+  a02fb8: f9401408     	ldr	x8, [x0, #0x28]
+  a02fbc: b40002e8     	cbz	x8, 0xa03018 <duckdb::ConflictManager::AddHit(unsigned long long, long long)+0x10c>
+  a02fc0: 38756908     	ldrb	w8, [x8, x21]
+  a02fc4: 370002a8     	tbnz	w8, #0x0, 0xa03018 <duckdb::ConflictManager::AddHit(unsigned long long, long long)+0x10c>
+  a02fc8: 910022c0     	add	x0, x22, #0x8
+  a02fcc: 940001ae     	bl	0xa03684 <duckdb::unique_ptr<duckdb::SelectionVector, std::__1::default_delete<duckdb::SelectionVector>, true>::operator->() const>
+  a02fd0: aa1603e8     	mov	x8, x22
+  a02fd4: f8410509     	ldr	x9, [x8], #0x10
+  a02fd8: f940000a     	ldr	x10, [x0]
+  a02fdc: b8357949     	str	w9, [x10, x21, lsl #2]
+  a02fe0: aa0803e0     	mov	x0, x8
+  a02fe4: 940001a8     	bl	0xa03684 <duckdb::unique_ptr<duckdb::SelectionVector, std::__1::default_delete<duckdb::SelectionVector>, true>::operator->() const>
+  a02fe8: f94002c8     	ldr	x8, [x22]
+  a02fec: f9400009     	ldr	x9, [x0]
+  a02ff0: b8287935     	str	w21, [x9, x8, lsl #2]
+  a02ff4: f94016c9     	ldr	x9, [x22, #0x28]
+  a02ff8: b4000069     	cbz	x9, 0xa03004 <duckdb::ConflictManager::AddHit(unsigned long long, long long)+0xf8>
+  a02ffc: 5280002a     	mov	w10, #0x1               ; =1
+  a03000: 3835692a     	strb	w10, [x9, x21]
+  a03004: f94012c9     	ldr	x9, [x22, #0x20]
+  a03008: f8287934     	str	x20, [x9, x8, lsl #3]
+  a0300c: f94002c8     	ldr	x8, [x22]
+  a03010: 91000508     	add	x8, x8, #0x1
+  a03014: f90002c8     	str	x8, [x22]
+  a03018: 52800014     	mov	w20, #0x0               ; =0
+  a0301c: f9400268     	ldr	x8, [x19]
+  a03020: f9401508     	ldr	x8, [x8, #0x28]
+  a03024: aa1303e0     	mov	x0, x19
+  a03028: d63f0100     	blr	x8
+  a0302c: aa1403e0     	mov	x0, x20
+  a03030: a9437bfd     	ldp	x29, x30, [sp, #0x30]
+  a03034: a9424ff4     	ldp	x20, x19, [sp, #0x20]
+  a03038: a94157f6     	ldp	x22, x21, [sp, #0x10]
+  a0303c: 910103ff     	add	sp, sp, #0x40
+  a03040: d65f03c0     	ret
+  a03044: aa0003f4     	mov	x20, x0
+  a03048: f9400268     	ldr	x8, [x19]
+  a0304c: f9401508     	ldr	x8, [x8, #0x28]
+  a03050: aa1303e0     	mov	x0, x19
+  a03054: d63f0100     	blr	x8
+  a03058: aa1403e0     	mov	x0, x20
+  a0305c: 9445c8ce     	bl	0x1b75394 <_write+0x1b75394>
+
+0000000000a03060 <duckdb::ConflictManager::AddSecondHit(unsigned long long, long long)>:
+  a03060: d10103ff     	sub	sp, sp, #0x40
+  a03064: a90157f6     	stp	x22, x21, [sp, #0x10]
+  a03068: a9024ff4     	stp	x20, x19, [sp, #0x20]
+  a0306c: a9037bfd     	stp	x29, x30, [sp, #0x30]
+  a03070: 9100c3fd     	add	x29, sp, #0x30
+  a03074: aa0203f4     	mov	x20, x2
+  a03078: aa0103f5     	mov	x21, x1
+  a0307c: aa0003f6     	mov	x22, x0
+  a03080: a90007e2     	stp	x2, x1, [sp]
+  a03084: 52800400     	mov	w0, #0x20               ; =32
+  a03088: 9445cab2     	bl	0x1b75b50 <_write+0x1b75b50>
+  a0308c: aa0003f3     	mov	x19, x0
+  a03090: 9000aca8     	adrp	x8, 0x1f97000 <typeinfo for std::__1::__shared_ptr_emplace<duckdb::StringHeap, std::__1::allocator<duckdb::StringHeap>>+0x10>
+  a03094: 91196108     	add	x8, x8, #0x658
+  a03098: a9005808     	stp	x8, x22, [x0]
+  a0309c: 910023e8     	add	x8, sp, #0x8
+  a030a0: 910003e9     	mov	x9, sp
+  a030a4: a9012408     	stp	x8, x9, [x0, #0x10]
+  a030a8: 394062c8     	ldrb	w8, [x22, #0x18]
+  a030ac: 34000148     	cbz	w8, 0xa030d4 <duckdb::ConflictManager::AddSecondHit(unsigned long long, long long)+0x74>
+  a030b0: f94046c9     	ldr	x9, [x22, #0x88]
+  a030b4: b40001c9     	cbz	x9, 0xa030ec <duckdb::ConflictManager::AddSecondHit(unsigned long long, long long)+0x8c>
+  a030b8: f94056c9     	ldr	x9, [x22, #0xa8]
+  a030bc: b4000089     	cbz	x9, 0xa030cc <duckdb::ConflictManager::AddSecondHit(unsigned long long, long long)+0x6c>
+  a030c0: 38756929     	ldrb	w9, [x9, x21]
+  a030c4: 7100053f     	cmp	w9, #0x1
+  a030c8: 54000121     	b.ne	0xa030ec <duckdb::ConflictManager::AddSecondHit(unsigned long long, long long)+0x8c>
+  a030cc: 7100051f     	cmp	w8, #0x1
+  a030d0: 54000060     	b.eq	0xa030dc <duckdb::ConflictManager::AddSecondHit(unsigned long long, long long)+0x7c>
+  a030d4: 3941e2c8     	ldrb	w8, [x22, #0x78]
+  a030d8: 36000128     	tbz	w8, #0x0, 0xa030fc <duckdb::ConflictManager::AddSecondHit(unsigned long long, long long)+0x9c>
+  a030dc: 52800015     	mov	w21, #0x0               ; =0
+  a030e0: 9000aca8     	adrp	x8, 0x1f97000 <typeinfo for std::__1::__shared_ptr_emplace<duckdb::StringHeap, std::__1::allocator<duckdb::StringHeap>>+0x10>
+  a030e4: 91196108     	add	x8, x8, #0x658
+  a030e8: 1400001f     	b	0xa03164 <duckdb::ConflictManager::AddSecondHit(unsigned long long, long long)+0x104>
+  a030ec: 52800035     	mov	w21, #0x1               ; =1
+  a030f0: 9000aca8     	adrp	x8, 0x1f97000 <typeinfo for std::__1::__shared_ptr_emplace<duckdb::StringHeap, std::__1::allocator<duckdb::StringHeap>>+0x10>
+  a030f4: 91196108     	add	x8, x8, #0x658
+  a030f8: 1400001b     	b	0xa03164 <duckdb::ConflictManager::AddSecondHit(unsigned long long, long long)+0x104>
+  a030fc: aa1603e0     	mov	x0, x22
+  a03100: 52800021     	mov	w1, #0x1                ; =1
+  a03104: 940000d9     	bl	0xa03468 <duckdb::ConflictManager::GetConflictData(unsigned long long)>
+  a03108: aa0003f6     	mov	x22, x0
+  a0310c: 91002000     	add	x0, x0, #0x8
+  a03110: 9400015d     	bl	0xa03684 <duckdb::unique_ptr<duckdb::SelectionVector, std::__1::default_delete<duckdb::SelectionVector>, true>::operator->() const>
+  a03114: aa1603e8     	mov	x8, x22
+  a03118: f8410509     	ldr	x9, [x8], #0x10
+  a0311c: f940000a     	ldr	x10, [x0]
+  a03120: b8357949     	str	w9, [x10, x21, lsl #2]
+  a03124: aa0803e0     	mov	x0, x8
+  a03128: 94000157     	bl	0xa03684 <duckdb::unique_ptr<duckdb::SelectionVector, std::__1::default_delete<duckdb::SelectionVector>, true>::operator->() const>
+  a0312c: f94002c8     	ldr	x8, [x22]
+  a03130: f9400009     	ldr	x9, [x0]
+  a03134: b8287935     	str	w21, [x9, x8, lsl #2]
+  a03138: f94016c9     	ldr	x9, [x22, #0x28]
+  a0313c: b4000069     	cbz	x9, 0xa03148 <duckdb::ConflictManager::AddSecondHit(unsigned long long, long long)+0xe8>
+  a03140: 5280002a     	mov	w10, #0x1               ; =1
+  a03144: 3835692a     	strb	w10, [x9, x21]
+  a03148: 52800015     	mov	w21, #0x0               ; =0
+  a0314c: f94012c9     	ldr	x9, [x22, #0x20]
+  a03150: f8287934     	str	x20, [x9, x8, lsl #3]
+  a03154: f94002c8     	ldr	x8, [x22]
+  a03158: 91000508     	add	x8, x8, #0x1
+  a0315c: f90002c8     	str	x8, [x22]
+  a03160: f9400268     	ldr	x8, [x19]
+  a03164: f9401508     	ldr	x8, [x8, #0x28]
+  a03168: aa1303e0     	mov	x0, x19
+  a0316c: d63f0100     	blr	x8
+  a03170: aa1503e0     	mov	x0, x21
+  a03174: a9437bfd     	ldp	x29, x30, [sp, #0x30]
+  a03178: a9424ff4     	ldp	x20, x19, [sp, #0x20]
+  a0317c: a94157f6     	ldp	x22, x21, [sp, #0x10]
+  a03180: 910103ff     	add	sp, sp, #0x40
+  a03184: d65f03c0     	ret
+  a03188: aa0003f4     	mov	x20, x0
+  a0318c: f9400268     	ldr	x8, [x19]
+  a03190: f9401508     	ldr	x8, [x8, #0x28]
+  a03194: aa1303e0     	mov	x0, x19
+  a03198: d63f0100     	blr	x8
+  a0319c: aa1403e0     	mov	x0, x20
+  a031a0: 9445c87d     	bl	0x1b75394 <_write+0x1b75394>
+
+0000000000a031a4 <duckdb::ConflictManager::AddNull(unsigned long long)>:
+  a031a4: a9be4ff4     	stp	x20, x19, [sp, #-0x20]!
+  a031a8: a9017bfd     	stp	x29, x30, [sp, #0x10]
+  a031ac: 910043fd     	add	x29, sp, #0x10
+  a031b0: aa0103f3     	mov	x19, x1

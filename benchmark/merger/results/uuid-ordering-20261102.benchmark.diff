@@ -1,0 +1,186 @@
+--- a/benchmark/merger/uuid_benchmark.cpp
++++ b/benchmark/merger/uuid_benchmark.cpp
+@@ -3,6 +3,7 @@
+ #include "duckdb/main/appender.hpp"
+ #include "duckdb/common/types/uuid.hpp"
+ #include <algorithm>
++#include <array>
+ #include <chrono>
+ #include <iomanip>
+ #include <iostream>
+@@ -45,14 +46,20 @@
+ int main(int argc, char **argv) {
+ 	try {
+ 		// start Anybase changes
+-		if (argc != 5 && argc != 6) throw std::runtime_error("Usage: uuid_benchmark DATABASE ROWS ITERATIONS SEED [UPDATES]");
++		if (argc < 5 || argc > 8) throw std::runtime_error("Usage: uuid_benchmark DATABASE ROWS ITERATIONS SEED [UPDATES [ORDER [LAYOUT]]]");
+ 		// end Anybase changes
+ 		const idx_t rows = std::stoull(argv[2]), iterations = std::stoull(argv[3]);
+ 		const uint64_t seed = std::stoull(argv[4]);
+ 		if (rows < 4 || rows % 4 || !iterations) throw std::runtime_error("Rows must be positive and divisible by four; iterations must be positive");
+ 		// start Anybase changes
+-		const idx_t updates = argc == 6 ? std::stoull(argv[5]) : rows / 4;
++		const idx_t updates = argc >= 6 ? std::stoull(argv[5]) : rows / 4;
+ 		if (!updates || updates > rows) throw std::runtime_error("Updates must be between 1 and rows");
++		const std::string input_order = argc >= 7 ? argv[6] : "random";
++		const std::string layout = argc >= 8 ? argv[7] : "insertion";
++		if (input_order != "random" && input_order != "primary-key" && input_order != "row-id" &&
++		    input_order != "prefix-8" && input_order != "prefix-gather")
++			throw std::runtime_error("Unknown input order");
++		if (layout != "insertion" && layout != "primary-key") throw std::runtime_error("Unknown storage layout");
+ 		// end Anybase changes
+ 		DuckDB db(argv[1]);
+ 		Connection con(db);
+@@ -69,6 +76,15 @@
+ 			uint64_t low = (Mix(seed ^ Mix(id)) & UINT64_C(0x3fffffffffffffff)) | UINT64_C(0x8000000000000000);
+ 			keys[id] = UUID::FromUHugeint(uhugeint_t(high, low));
+ 		}
++		// start Anybase changes
++		std::vector<idx_t> load_order = order, physical_position(rows), selected(updates);
++		if (layout == "primary-key") {
++			std::sort(load_order.begin(), load_order.end(), [&](idx_t a, idx_t b) { return keys[a] < keys[b]; });
++		}
++		for (idx_t i = 0; i < rows; ++i) physical_position[load_order[i]] = i;
++		uint64_t workload_fingerprint = 0;
++		std::vector<idx_t> partitioned(input_order == "prefix-8" || input_order == "prefix-gather" ? updates : 0);
++		// end Anybase changes
+ 		DataChunk chunk;
+ 		chunk.Initialize(Allocator::DefaultAllocator(), TYPES);
+ 		const auto setup_start = Clock::now();
+@@ -78,7 +94,12 @@
+ 			for (idx_t offset = 0; offset < rows; offset += STANDARD_VECTOR_SIZE) {
+ 				chunk.Reset();
+ 				chunk.SetCardinality(std::min<idx_t>(STANDARD_VECTOR_SIZE, rows - offset));
+-				for (idx_t r = 0; r < chunk.size(); ++r) Fill(chunk, r, offset + r, 0, seed, keys[offset + r]);
++				// start Anybase changes
++				for (idx_t r = 0; r < chunk.size(); ++r) {
++					auto id = load_order[offset + r];
++					Fill(chunk, r, id, 0, seed, keys[id]);
++				}
++				// end Anybase changes
+ 				initial.AppendDataChunk(chunk);
+ 			}
+ 			initial.Close();
+@@ -90,8 +111,16 @@
+ 		DataChunk batch;
+ 		batch.Initialize(Allocator::DefaultAllocator(), TYPES, updates);
+ 		batch.SetCardinality(updates);
++		// start Anybase changes
++		DataChunk reordered;
++		SelectionVector prefix_selection;
++		if (input_order == "prefix-gather") {
++			reordered.Initialize(Allocator::DefaultAllocator(), TYPES, updates);
++			prefix_selection.Initialize(updates);
++		}
++		// end Anybase changes
+ 		std::mt19937_64 rng(seed);
+-		std::cout << "iteration,rows,update_rows,prepare_ms,append_ms,final_flush_ms,commit_ms,total_ms\n" << std::setprecision(12);
++		std::cout << "iteration,rows,update_rows,prepare_ms,reorder_ms,append_ms,final_flush_ms,commit_ms,total_ms\n" << std::setprecision(12);
+ 		for (idx_t iteration = 1; iteration <= iterations; ++iteration) {
+ 			const auto prepare = Clock::now();
+ 			// Partial Fisher-Yates: uniform sampling without replacement, independently each iteration.
+@@ -99,23 +128,61 @@
+ 				std::uniform_int_distribution<idx_t> pick(i, rows - 1);
+ 				std::swap(order[i], order[pick(rng)]);
+ 			}
++			// start Anybase changes
++			// Never reorder the sampling state: every mode must select identical keys each iteration.
++			std::copy(order.begin(), order.begin() + updates, selected.begin());
++			for (auto id : selected) workload_fingerprint += Mix(id ^ Mix(iteration));
++			const auto order_start = Clock::now();
++			if (input_order == "primary-key") {
++				std::sort(selected.begin(), selected.end(), [&](idx_t a, idx_t b) { return keys[a] < keys[b]; });
++			} else if (input_order == "row-id") {
++				std::sort(selected.begin(), selected.end(), [&](idx_t a, idx_t b) { return physical_position[a] < physical_position[b]; });
++			} else if (input_order == "prefix-8") {
++				// Stable O(N) partition by the first ART key byte; each bucket remains unordered.
++				auto prefix = [&](idx_t id) { return (uint64_t(keys[id].upper) ^ (UINT64_C(1) << 63)) >> 56; };
++				std::array<idx_t, 256> offsets = {};
++				for (auto id : selected) offsets[prefix(id)]++;
++				idx_t position = 0;
++				for (auto &offset : offsets) { auto count = offset; offset = position; position += count; }
++				for (auto id : selected) partitioned[offsets[prefix(id)]++] = id;
++				selected.swap(partitioned);
++			}
++			double reorder_ms = Ms(order_start, Clock::now());
++			// end Anybase changes
+ 			for (idx_t r = 0; r < updates; ++r) {
+-				auto id = order[r];
++				// start Anybase changes
++				auto id = selected[r];
++				// end Anybase changes
+ 				Fill(batch, r, id, iteration, seed, keys[id]);
+ 				last_generation[id] = iteration;
+ 			}
++			// start Anybase changes
++			if (input_order == "prefix-gather") {
++				const auto gather_start = Clock::now();
++				auto prefix = [&](idx_t id) { return (uint64_t(keys[id].upper) ^ (UINT64_C(1) << 63)) >> 56; };
++				std::array<idx_t, 256> offsets = {};
++				for (auto id : selected) offsets[prefix(id)]++;
++				idx_t position = 0;
++				for (auto &offset : offsets) { auto count = offset; offset = position; position += count; }
++				for (idx_t i = 0; i < updates; i++) prefix_selection.set_index(offsets[prefix(selected[i])]++, i);
++				reordered.Reset();
++				batch.Copy(reordered, prefix_selection, updates, 0);
++				reorder_ms += Ms(gather_start, Clock::now());
++			}
++			auto &input_batch = input_order == "prefix-gather" ? reordered : batch;
++			// end Anybase changes
+ 			const auto prepared = Clock::now();
+ 			const auto start = Clock::now();
+ 			Query(con, "BEGIN");
+ 			Merger merger(con, "target");
+ 			const auto append_start = Clock::now();
+-			merger.AppendDataChunk(batch); // One API call for the entire update RecordBatch.
++			merger.AppendDataChunk(input_batch); // One API call for the entire update RecordBatch.
+ 			const auto appended = Clock::now();
+ 			merger.Close(); // Append auto-flushes the entire oversized batch; Close handles any remainder.
+ 			const auto flushed = Clock::now();
+ 			Query(con, "COMMIT");
+ 			const auto committed = Clock::now();
+-			std::cout << iteration << ',' << rows << ',' << updates << ',' << Ms(prepare, prepared) << ','
++			std::cout << iteration << ',' << rows << ',' << updates << ',' << Ms(prepare, prepared) << ',' << reorder_ms << ','
+ 			          << Ms(append_start, appended) << ',' << Ms(appended, flushed) << ',' << Ms(flushed, committed)
+ 			          << ',' << Ms(start, committed) << std::endl;
+ 		}
+@@ -137,6 +204,9 @@
+ 		}
+ 		if (verified != rows) throw std::runtime_error("Missing rows after merge");
+ 		std::cerr << "Verified all " << verified * TYPES.size() << " cells after " << iterations << " iterations\n";
++		// start Anybase changes
++		std::cerr << "Workload fingerprint " << workload_fingerprint << " order=" << input_order << " layout=" << layout << "\n";
++		// end Anybase changes
+ 	} catch (const std::exception &ex) {
+ 		std::cerr << ex.what() << '\n';
+ 		return 1;
+--- a/benchmark/merger/run_uuid.py
++++ b/benchmark/merger/run_uuid.py
+@@ -23,6 +23,8 @@
+     parser.add_argument('--iterations', type=int, default=1000)
+     parser.add_argument('--seed', type=int, default=20261021)
+     parser.add_argument('--jobs', type=int, default=4)
++    parser.add_argument('--order', choices=['random', 'primary-key', 'row-id', 'prefix-8', 'prefix-gather'], default='random')
++    parser.add_argument('--layout', choices=['insertion', 'primary-key'], default='insertion')
+     args = parser.parse_args()
+     if args.rows < 4 or args.rows % 4 or args.iterations < 1 or args.jobs < 1:
+         parser.error('rows >= 4 and divisible by four, iterations >= 1, jobs >= 1 required')
+@@ -79,7 +81,7 @@
+     (output / 'metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
+     (output / 'source.diff').write_text(capture(['git', 'diff', '--', 'src']) + '\n')
+     with tempfile.TemporaryDirectory(prefix='duckdb-uuid-merge-') as temp:
+-        command = [str(executable), str(Path(temp) / 'bench.duckdb'), str(args.rows), str(args.iterations), str(args.seed), str(args.updates)]
++        command = [str(executable), str(Path(temp) / 'bench.duckdb'), str(args.rows), str(args.iterations), str(args.seed), str(args.updates), args.order, args.layout]
+         with (output / 'runs.csv').open('w') as measurements, (output / 'run.log').open('w') as log:
+             process = subprocess.Popen(command, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=log)
+             for index, line in enumerate(process.stdout):
+@@ -104,6 +106,9 @@
+         return dict(mean=statistics.mean(values), median=statistics.median(values), min=values[0], max=values[-1],
+                     p90=percentile(.90), p95=percentile(.95), p99=percentile(.99))
+     summary = {key: describe([float(r[key]) for r in results]) for key in results[0] if key.endswith('_ms')}
++    summary['append_plus_flush_ms'] = describe([float(r['append_ms']) + float(r['final_flush_ms']) for r in results])
++    summary['reorder_plus_append_plus_flush_ms'] = describe([float(r['reorder_ms']) + float(r['append_ms']) + float(r['final_flush_ms']) for r in results])
++    summary['prepare_plus_append_plus_flush_ms'] = describe([float(r['prepare_ms']) + float(r['append_ms']) + float(r['final_flush_ms']) for r in results])
+     totals = [float(r['total_ms']) for r in results]
+     summary['total_measured_seconds'] = sum(totals) / 1000
+     summary['first_100_total_ms'] = describe(totals[:100])

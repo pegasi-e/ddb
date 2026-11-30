@@ -1,0 +1,94 @@
+--- before/test/appender/test_merger_conflicts.cpp
++++ after/test/appender/test_merger_conflicts.cpp
+@@ -2,6 +2,17 @@
+ #include "duckdb.hpp"
+ #include "duckdb/common/types/conflict_manager.hpp"
+ #include "duckdb/common/types/constraint_conflict_info.hpp"
++// start Anybase changes
++#include "duckdb/catalog/catalog.hpp"
++#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
++#include "duckdb/execution/index/art/art_operator.hpp"
++#include "duckdb/execution/index/art/node48.hpp"
++#include "duckdb/execution/index/art/node256.hpp"
++#include "duckdb/main/client_context.hpp"
++#include "duckdb/storage/data_table.hpp"
++#include "duckdb/storage/table/append_state.hpp"
++#include "duckdb/storage/table/data_table_info.hpp"
++// end Anybase changes
+ 
+ using namespace duckdb;
+ 
+@@ -229,3 +240,73 @@
+ 	}
+ }
+ // end Anybase changes
++
++// start Anybase changes
++TEST_CASE("ART lookup dispatch preserves node types and terminal node identity", "[merger][conflicts][artdispatch]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	ConflictQuery(con, "CREATE TABLE dispatch_target(k INTEGER)");
++	ConflictQuery(con, "CREATE UNIQUE INDEX dispatch_idx ON dispatch_target(k)");
++	con.context->RunFunctionInTransaction([&]() {
++		auto &table = Catalog::GetEntry<TableCatalogEntry>(*con.context, INVALID_CATALOG, DEFAULT_SCHEMA, "dispatch_target");
++		auto index = table.GetStorage().GetDataTableInfo()->GetIndexes().Find("dispatch_idx");
++		REQUIRE(index);
++		auto &art = index->Cast<ART>();
++		IndexLock lock;
++		art.InitializeLock(lock);
++		data_t byte = 0;
++		ARTKey key(&byte, 1);
++		ARTKey empty_key;
++		Node empty;
++		REQUIRE_FALSE(ARTOperator::Lookup(art, empty, empty_key, 0));
++		for (auto type : {NType::LEAF, NType::LEAF_INLINED, NType::NODE_7_LEAF, NType::NODE_15_LEAF,
++		                  NType::NODE_256_LEAF}) {
++			Node terminal;
++			terminal.SetMetadata(static_cast<uint8_t>(type));
++			REQUIRE(ARTOperator::Lookup(art, terminal, empty_key, 0).get() == &terminal);
++		}
++		for (auto metadata : {1, 2, 3, 4, 5, 6, 42, 0}) {
++			Node gate;
++			gate.SetMetadata(static_cast<uint8_t>(metadata | 0x80));
++			REQUIRE(ARTOperator::Lookup(art, gate, empty_key, 0).get() == &gate);
++		}
++		Node invalid;
++		invalid.SetMetadata(42);
++		REQUIRE_THROWS_WITH(ARTOperator::Lookup(art, invalid, key, 0),
++		                    Catch::Matchers::Contains("Invalid node type for GetChildInternal: 42."));
++		const NType types[] = {NType::NODE_4, NType::NODE_16, NType::NODE_48, NType::NODE_256};
++		const idx_t capacities[] = {4, 16, 48, 256};
++		for (idx_t t = 0; t < 4; t++) {
++			INFO("internal node type: " << static_cast<int>(types[t]));
++			Node root;
++			Node::New(art, root, types[t]);
++			for (idx_t i = 0; i < capacities[t] - 1; i++) {
++				auto child_byte = static_cast<uint8_t>((i * 73) & 255);
++				Node child;
++				child.SetMetadata(static_cast<uint8_t>(NType::LEAF_INLINED));
++				child.SetRowId(1000 + child_byte);
++				Node::InsertChild(art, root, child_byte, child);
++			}
++			REQUIRE(root.GetType() == types[t]);
++			for (idx_t b = 0; b < 256; b++) {
++				byte = static_cast<data_t>(b);
++				auto expected = root.GetChild(art, byte);
++				auto actual = ARTOperator::Lookup(art, root, key, 0);
++				REQUIRE(actual.get() == expected.get());
++				if (actual) {
++					REQUIRE(actual->GetRowId() == row_t(1000 + b));
++				}
++			}
++			// Small nodes retain an entry for an empty child and must report corruption.
++			root.ReplaceChild(art, 0, Node());
++			byte = 0;
++			if (types[t] == NType::NODE_256) {
++				REQUIRE_FALSE(ARTOperator::Lookup(art, root, key, 0));
++			} else {
++				REQUIRE_THROWS_AS(ARTOperator::Lookup(art, root, key, 0), InternalException);
++			}
++			Node::FreeNode(art, root);
++		}
++	});
++}
++// end Anybase changes

@@ -1,0 +1,1001 @@
+diff --git a/src/common/types/conflict_manager.cpp b/src/common/types/conflict_manager.cpp
+index 9348fd5c039..3b2df9f69fa 100644
+--- a/src/common/types/conflict_manager.cpp
++++ b/src/common/types/conflict_manager.cpp
+@@ -41,7 +41,9 @@ bool ConflictManager::IsConflict(LookupResultType type) {
+ 	}
+ }
+ 
+-bool ConflictManager::AddHit(const idx_t index_in_chunk, const std::function<void()> &callback) {
++// start Anybase changes
++template <class CALLBACK>
++bool ConflictManager::AddHitInternal(const idx_t index_in_chunk, const CALLBACK &callback) {
+ 	D_ASSERT(index_in_chunk < chunk_size);
+ 	if (ShouldThrow(index_in_chunk)) {
+ 		return true;
+@@ -66,12 +68,13 @@ bool ConflictManager::AddHit(const idx_t index_in_chunk, const std::function<voi
+ }
+ 
+ bool ConflictManager::AddHit(const idx_t index_in_chunk, const row_t row_id) {
+-	return AddHit(index_in_chunk, [&]() { AddRowId(index_in_chunk, row_id); });
++	return AddHitInternal(index_in_chunk, [&]() { AddRowId(index_in_chunk, row_id); });
+ }
+ 
+ bool ConflictManager::AddSecondHit(const idx_t index_in_chunk, const row_t row_id) {
+-	return AddHit(index_in_chunk, [&]() { AddSecondRowId(index_in_chunk, row_id); });
++	return AddHitInternal(index_in_chunk, [&]() { AddSecondRowId(index_in_chunk, row_id); });
+ }
++// end Anybase changes
+ 
+ bool ConflictManager::AddNull(const idx_t index_in_chunk) {
+ 	D_ASSERT(index_in_chunk < chunk_size);
+@@ -128,7 +131,7 @@ bool ConflictManager::ShouldThrow(const idx_t index_in_chunk) const {
+ 
+ 	// If we have already seen a conflict for this index, then we don't throw.
+ 	D_ASSERT(mode == ConflictManagerMode::THROW);
+-	return conflict_rows.find(index_in_chunk) == conflict_rows.end();
++	return !HasRecordedConflict(index_in_chunk);
+ }
+ 
+ bool ConflictManager::IgnoreNulls() const {
+diff --git a/src/execution/index/art/art.cpp b/src/execution/index/art/art.cpp
+index cbe3355b0d0..1b6ee202025 100644
+--- a/src/execution/index/art/art.cpp
++++ b/src/execution/index/art/art.cpp
+@@ -1,3 +1,4 @@
++#include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/execution/index/art/art.hpp"
+ 
+ #include "duckdb/common/types/conflict_manager.hpp"
+@@ -927,9 +928,11 @@ void ART::VerifyLeaf(const Node &leaf, const ARTKey &key, DeleteIndexInfo delete
+ // start Anybase changes
+ void ART::VerifyConstraint(DataChunk &chunk, IndexAppendInfo &info, ConflictManager &manager, bool allow_non_standard_vector_size) {
+ // end Anybase changes
++	MergerProfileScope art_timer(MergerProfilePhase::ART_VERIFY);
+ 	// Lock the index during constraint checking.
+ 	lock_guard<mutex> l(lock);
+ 
++	MergerProfileScope keys_timer(MergerProfilePhase::ART_KEYS);
+ 	// start Anybase changes
+ 	idx_t capacity = allow_non_standard_vector_size && chunk.size() > STANDARD_VECTOR_SIZE ? chunk.size() : STANDARD_VECTOR_SIZE;
+ 	// end Anybase changes
+@@ -944,22 +947,79 @@ void ART::VerifyConstraint(DataChunk &chunk, IndexAppendInfo &info, ConflictMana
+ 	GenerateKeys<>(arena_allocator, expr_chunk, keys);
+ 
+ 	optional_idx conflict_idx;
+-	for (idx_t i = 0; !conflict_idx.IsValid() && i < chunk.size(); i++) {
+-		if (keys[i].Empty()) {
+-			if (manager.AddNull(i)) {
+-				conflict_idx = i;
++
++// start Anybase changes
++	keys_timer.Finish();
++	MergerProfileScope lookup_timer(MergerProfilePhase::ART_LOOKUP);
++	ARTBufferAccessProfile buffer_profile(allow_non_standard_vector_size, chunk.size());
++	if (buffer_profile.Active()) {
++		for (idx_t i = 0; i < allocators->size(); i++) {
++			buffer_profile.Register(i, (*allocators)[i].get());
++		}
++	}
++
++	// Confined to the custom Merger's large-batch verification while holding this ART's lock.
++	array<FixedSizeAllocator::LookupCache, ALLOCATOR_COUNT> lookup_caches;
++	static const bool reuse_buffers = []() {
++		auto value = std::getenv("DUCKDB_ART_BUFFER_CACHE");
++		return !value || std::strcmp(value, "0") != 0;
++	}();
++	if (reuse_buffers && allow_non_standard_vector_size && owns_data && chunk.size() > STANDARD_VECTOR_SIZE) {
++		for (idx_t i = 0; i < allocators->size(); i++) {
++			lookup_caches[i].Bind(*(*allocators)[i]);
++		}
++	}
++
++	static const idx_t lookup_lanes = []() -> idx_t {
++		auto value = std::getenv("DUCKDB_ART_LOOKUP_LANES");
++		if (value && std::strcmp(value, "1") == 0) {
++			return 1;
++		}
++		if (value && std::strcmp(value, "4") == 0) {
++			return 4;
++		}
++		return 8;
++	}();
++	if (lookup_lanes > 1 && allow_non_standard_vector_size && chunk.size() > STANDARD_VECTOR_SIZE) {
++		array<ARTOperator::LookupResult, 8> results;
++		for (idx_t base = 0; base < chunk.size() && !conflict_idx.IsValid(); base += lookup_lanes) {
++			auto count = MinValue<idx_t>(lookup_lanes, chunk.size() - base);
++			ARTOperator::LookupBatch(*this, tree, keys.data() + base, count, results);
++			for (idx_t lane = 0; lane < count && !conflict_idx.IsValid(); lane++) {
++				auto i = base + lane;
++				if (keys[i].Empty()) {
++					if (manager.AddNull(i)) {
++						conflict_idx = i;
++					}
++				} else if (results[lane].error) {
++					std::rethrow_exception(results[lane].error);
++				} else if (results[lane].leaf) {
++					VerifyLeaf(*results[lane].leaf, keys[i], DeleteIndexInfo(info.delete_indexes), manager, conflict_idx, i);
++				}
+ 			}
+-			continue;
+ 		}
++	} else {
++		for (idx_t i = 0; !conflict_idx.IsValid() && i < chunk.size(); i++) {
++			if (keys[i].Empty()) {
++				if (manager.AddNull(i)) {
++					conflict_idx = i;
++				}
++				continue;
++			}
+ 
+-		auto leaf = ARTOperator::Lookup(*this, tree, keys[i], 0);
+-		if (!leaf) {
+-			continue;
++			auto leaf = ARTOperator::Lookup(*this, tree, keys[i], 0);
++			if (!leaf) {
++				continue;
++			}
++			VerifyLeaf(*leaf, keys[i], DeleteIndexInfo(info.delete_indexes), manager, conflict_idx, i);
+ 		}
+-		VerifyLeaf(*leaf, keys[i], DeleteIndexInfo(info.delete_indexes), manager, conflict_idx, i);
+ 	}
++// end Anybase changes
+ 
+ 	manager.FinishLookup();
++// start Anybase changes
++	lookup_timer.Finish();
++// end Anybase changes
+ 	if (!conflict_idx.IsValid()) {
+ 		return;
+ 	}
+diff --git a/src/execution/index/fixed_size_buffer.cpp b/src/execution/index/fixed_size_buffer.cpp
+index 1cf36c1a535..5dd2b4516c9 100644
+--- a/src/execution/index/fixed_size_buffer.cpp
++++ b/src/execution/index/fixed_size_buffer.cpp
+@@ -71,6 +71,20 @@ FixedSizeBuffer::~FixedSizeBuffer() {
+ 	}
+ }
+ 
++// start Anybase changes
++BufferHandle FixedSizeBuffer::PinForLookup(const bool dirty_p) {
++	lock_guard<mutex> l(lock);
++	if (!InMemory()) {
++		LoadFromDisk();
++	}
++	if (dirty_p) {
++		dirty = true;
++	}
++	auto resident_block = buffer_handle.GetBlockHandle();
++	return block_manager.buffer_manager.Pin(resident_block);
++}
++// end Anybase changes
++
+ void FixedSizeBuffer::Serialize(PartialBlockManager &partial_block_manager, const idx_t available_segments,
+                                 const idx_t segment_size, const idx_t bitmask_offset) {
+ 	D_ASSERT(readers == 0);
+diff --git a/src/include/duckdb/common/types/conflict_manager.hpp b/src/include/duckdb/common/types/conflict_manager.hpp
+index 00f74f09ccd..6ef1439ef0b 100644
+--- a/src/include/duckdb/common/types/conflict_manager.hpp
++++ b/src/include/duckdb/common/types/conflict_manager.hpp
+@@ -139,8 +139,10 @@ private:
+ 	//! All matching indexes by their name (unique identifier).
+ 	case_insensitive_set_t index_names;
+ 
++//start Anybase changes
+ 	//! Registers all conflicting rows in a data chunk.
+-	unordered_set<idx_t> conflict_rows;
++	// unordered_set<idx_t> conflict_rows;
++//end Anybase changes
+ 	//! True, if we can skip recording any further conflicts.
+ 	bool finished = false;
+ 
+@@ -197,10 +199,20 @@ private:
+ private:
+ 	//! Returns true, if we register a conflict for the lookup type.
+ 	bool IsConflict(LookupResultType type);
+-	//! Adds a hit to the conflicts.
+-	bool AddHit(const idx_t index_in_chunk, const std::function<void()> &callback);
++	// start Anybase changes
++	//! Keep per-hit callbacks concrete to avoid allocating a std::function wrapper.
++	template <class CALLBACK>
++	bool AddHitInternal(const idx_t index_in_chunk, const CALLBACK &callback);
++	// end Anybase changes
+ 	//! Determine visible row ID for each index with two possible row IDs.
+ 	void Finalize(const std::function<bool(const row_t row_id)> &callback);
++//start Anybase changes
++	//! Tests existing primary conflict flags without allocating on a miss.
++	bool HasRecordedConflict(const idx_t index_in_chunk) const {
++		// An uninitialized validity array means "all valid", not "no conflicts".
++		return HasConflicts() && conflict_data[FIRST].validity.RowIsValid(index_in_chunk);
++	}
++//end Anybase changes
+ 	//! Returns true, if the conflict manager should throw an exception, else false.
+ 	bool ShouldThrow(const idx_t index_in_chunk) const;
+ 	//! Returns true, if we ignore NULLs, else false.
+@@ -222,20 +234,21 @@ private:
+ 
+ 	//! Adds a row ID to the primary conflict data.
+ 	void AddRowId(const idx_t index_in_chunk, const row_t row_id) {
+-		// Only ON CONFLICT DO NOTHING can have multiple conflict targets,
+-		// which can cause multiple row IDs per index_in_chunk.
+-		// We let them overwrite each other, as we don't need the row IDs later.
+-		auto elem = conflict_rows.find(index_in_chunk);
+-		if (elem == conflict_rows.end()) {
+-			// We have not yet seen this conflict: insert.
+-			conflict_rows.insert(index_in_chunk);
+-			GetConflictData(FIRST).Insert(index_in_chunk, row_id);
++// start Anybase changes
++		// Untargeted DO NOTHING can discover the same input position through
++		// multiple indexes. Keep its first row ID, matching the existing behavior.
++		auto &data = GetConflictData(FIRST);
++		if (!data.validity.RowIsValid(index_in_chunk)) {
++			data.Insert(index_in_chunk, row_id);
+ 		}
++// end Anybase changes
+ 	}
+ 
+ 	//! Adds a row ID to the secondary conflict data.
+ 	void AddSecondRowId(const idx_t index_in_chunk, const row_t row_id) {
+-		D_ASSERT(conflict_rows.find(index_in_chunk) != conflict_rows.end());
++// start Anybase changes
++		D_ASSERT(HasRecordedConflict(index_in_chunk));
++// end Anybase changes
+ 		GetConflictData(SECOND).Insert(index_in_chunk, row_id);
+ 	}
+ };
+diff --git a/src/include/duckdb/execution/index/art/art_operator.hpp b/src/include/duckdb/execution/index/art/art_operator.hpp
+index f6d8673a2a4..e25d390f2ce 100644
+--- a/src/include/duckdb/execution/index/art/art_operator.hpp
++++ b/src/include/duckdb/execution/index/art/art_operator.hpp
+@@ -13,11 +13,38 @@
+ #include "duckdb/execution/index/art/prefix.hpp"
+ #include "duckdb/execution/index/art/leaf.hpp"
+ #include "duckdb/execution/index/art/base_node.hpp"
++// start Anybase changes
++#include <exception>
++// end Anybase changes
+ 
+ namespace duckdb {
+ 
+ //! ARTOperator provides functionality for different ART operations.
+ class ARTOperator {
++	// start Anybase changes
++private:
++	//! Compare short prefixes with bounded, unaligned loads; use libc for longer prefixes.
++	static bool PrefixMatches(const_data_ptr_t prefix, const_data_ptr_t key, const idx_t count) {
++		if (count > 16) {
++			return memcmp(prefix, key, count) == 0;
++		}
++		// The first and last words cover the prefix without reading past either end.
++		if (count >= 8) {
++			return Load<uint64_t>(prefix) == Load<uint64_t>(key) &&
++			       Load<uint64_t>(prefix + count - 8) == Load<uint64_t>(key + count - 8);
++		}
++		if (count >= 4) {
++			return Load<uint32_t>(prefix) == Load<uint32_t>(key) &&
++			       Load<uint32_t>(prefix + count - 4) == Load<uint32_t>(key + count - 4);
++		}
++		if (count >= 2) {
++			return Load<uint16_t>(prefix) == Load<uint16_t>(key) &&
++			       Load<uint16_t>(prefix + count - 2) == Load<uint16_t>(key + count - 2);
++		}
++		return !count || *prefix == *key;
++	}
++	// end Anybase changes
++
+ public:
+ 	//! Lookup returns a pointer to the leaf matching the key,
+ 	//! or nullptr, if no such leaf exists.
+@@ -33,13 +60,16 @@ public:
+ 			// Traverse the prefix.
+ 			if (ref.get().GetType() == NType::PREFIX) {
+ 				Prefix prefix(art, ref.get());
+-				for (idx_t i = 0; i < prefix.data[art.PrefixCount()]; i++) {
+-					if (prefix.data[i] != key[depth]) {
+-						// The key and the prefix don't match.
++				// start Anybase changes
++				const idx_t count = prefix.data[art.PrefixCount()];
++				if (count) {
++					if (depth >= key.len || count > key.len - depth ||
++					    !PrefixMatches(prefix.data, key.data + depth, count)) {
+ 						return nullptr;
+ 					}
+-					depth++;
+ 				}
++				depth += count;
++				// end Anybase changes
+ 				ref = *prefix.ptr;
+ 				continue;
+ 			}
+@@ -62,6 +92,69 @@ public:
+ 		return nullptr;
+ 	}
+ 
++	// start Anybase changes
++	struct LookupResult {
++		unsafe_optional_ptr<const Node> leaf;
++		std::exception_ptr error;
++	};
++	//! Advance independent traversals one hop per lane, without changing node dispatch.
++	//! Errors are deferred so the caller can verify leaves and report errors in input order.
++	static void LookupBatch(ART &art, const Node &root, const ARTKey *keys, idx_t count,
++	                        array<LookupResult, 8> &results) {
++		D_ASSERT(count <= 8);
++		struct Lane {
++			const Node *node;
++			idx_t depth;
++			bool done;
++		};
++		array<Lane, 8> lanes;
++		idx_t pending = count;
++		for (idx_t i = 0; i < count; i++) {
++			lanes[i] = {&root, 0, keys[i].Empty()};
++			pending -= lanes[i].done;
++			results[i].leaf = nullptr;
++			results[i].error = std::exception_ptr();
++		}
++		while (pending) {
++			for (idx_t i = 0; i < count; i++) {
++				auto &lane = lanes[i];
++				if (lane.done) {
++					continue;
++				}
++				try {
++					auto &node = *lane.node;
++					if (!node.HasMetadata()) {
++						lane.done = true;
++					} else if (node.IsAnyLeaf() || node.GetGateStatus() == GateStatus::GATE_SET) {
++						results[i].leaf = lane.node;
++						lane.done = true;
++					} else if (node.GetType() == NType::PREFIX) {
++						Prefix prefix(art, node);
++						const idx_t size = prefix.data[art.PrefixCount()];
++						if (size && (lane.depth >= keys[i].len || size > keys[i].len - lane.depth ||
++						             !PrefixMatches(prefix.data, keys[i].data + lane.depth, size))) {
++							lane.done = true;
++						} else {
++							lane.depth += size;
++							lane.node = prefix.ptr;
++						}
++					} else {
++						D_ASSERT(lane.depth < keys[i].len);
++						auto child = node.GetChild(art, keys[i][lane.depth]);
++						lane.node = child.get();
++						lane.done = !child;
++						lane.depth++;
++					}
++				} catch (...) {
++					results[i].error = std::current_exception();
++					lane.done = true;
++				}
++				pending -= lane.done;
++			}
++		}
++	}
++	// end Anybase changes
++
+ 	//! LookupInLeaf returns true if the rowid is in the leaf:
+ 	//! 1) If the leaf is an inlined leaf, check if the rowid matches.
+ 	//! 2) If the leaf is a gate node, perform a search in the nested ART for the rowid.
+diff --git a/src/include/duckdb/execution/index/fixed_size_allocator.hpp b/src/include/duckdb/execution/index/fixed_size_allocator.hpp
+index 62fc8bd5b48..897b6eb8506 100644
+--- a/src/include/duckdb/execution/index/fixed_size_allocator.hpp
++++ b/src/include/duckdb/execution/index/fixed_size_allocator.hpp
+@@ -17,6 +17,9 @@
+ #include "duckdb/execution/index/index_pointer.hpp"
+ #include "duckdb/storage/buffer_manager.hpp"
+ #include "duckdb/storage/partial_block_manager.hpp"
++// start Anybase changes
++#include "duckdb/common/art_buffer_profile.hpp"
++// end Anybase changes
+ 
+ namespace duckdb {
+ 
+@@ -25,6 +28,64 @@ namespace duckdb {
+ //! It is also possible to directly request a C++ pointer to the underlying segment of an index pointer.
+ class FixedSizeAllocator {
+ public:
++	// start Anybase changes
++	//! A bounded lookup-only cache. Requires exclusive ART access and no allocator mutation.
++	//! Its independent pins outlive every returned address and are released before the ART lock.
++	class LookupCache {
++	public:
++		LookupCache() = default;
++		~LookupCache() {
++			if (owner) {
++				D_ASSERT(owner->lookup_cache == this);
++				owner->lookup_cache = nullptr;
++			}
++		}
++		LookupCache(const LookupCache &) = delete;
++		LookupCache &operator=(const LookupCache &) = delete;
++		void Bind(FixedSizeAllocator &allocator) {
++			D_ASSERT(!owner && !allocator.lookup_cache);
++			if (allocator.buffers.empty()) {
++				return;
++			}
++			idx_t capacity = 1;
++			while (capacity < allocator.buffers.size() && capacity < 256) {
++				capacity *= 2;
++			}
++			entries.resize(capacity);
++			owner = &allocator;
++			owner->lookup_cache = this;
++		}
++		data_ptr_t Resolve(const idx_t buffer_id, const bool dirty) {
++			auto &entry = entries[buffer_id & (entries.size() - 1)];
++			if (entry.id != buffer_id) {
++				auto it = owner->buffers.find(buffer_id);
++				D_ASSERT(it != owner->buffers.end());
++				auto &buffer = *it->second;
++				entry.pin = buffer.PinForLookup(dirty);
++				entry.base = entry.pin.Ptr();
++				entry.buffer = &buffer;
++				entry.dirty = dirty;
++				entry.id = buffer_id;
++			} else if (dirty && !entry.dirty) {
++				entry.pin = entry.buffer->PinForLookup(true);
++				entry.base = entry.pin.Ptr();
++				entry.dirty = true;
++			}
++			return entry.base;
++		}
++	private:
++		struct Entry {
++			idx_t id = NumericLimits<idx_t>::Maximum();
++			BufferHandle pin;
++			data_ptr_t base = nullptr;
++			FixedSizeBuffer *buffer = nullptr;
++			bool dirty = false;
++		};
++		FixedSizeAllocator *owner = nullptr;
++		unsafe_vector<Entry> entries;
++	};
++	// end Anybase changes
++
+ 	//! We can vacuum 10% or more of the total in-memory footprint
+ 	static constexpr uint8_t VACUUM_THRESHOLD = 10;
+ 
+@@ -67,6 +128,12 @@ public:
+ 	//! DEPRECATED. Use segment handles.
+ 	inline data_ptr_t Get(const IndexPointer ptr, const bool dirty = true) {
+ 		D_ASSERT(ptr.GetOffset() < available_segments_per_buffer);
++		// start Anybase changes
++		RecordARTBufferAccess(this, ptr.GetBufferId(), dirty);
++		if (lookup_cache) {
++			return lookup_cache->Resolve(ptr.GetBufferId(), dirty) + ptr.GetOffset() * segment_size + bitmask_offset;
++		}
++		// end Anybase changes
+ 
+ 		auto buffer_it = buffers.find(ptr.GetBufferId());
+ 		D_ASSERT(buffer_it != buffers.end());
+@@ -185,6 +252,9 @@ private:
+ 
+ 	//! Buffers containing the segments.
+ 	unordered_map<idx_t, unique_ptr<FixedSizeBuffer>> buffers;
++// start Anybase changes
++	LookupCache *lookup_cache = nullptr;
++// end Anybase changes
+ 	//! Buffers with free space.
+ 	unordered_set<idx_t> buffers_with_free_space;
+ 	//! Caches the next buffer to be filled up.
+diff --git a/src/include/duckdb/execution/index/fixed_size_buffer.hpp b/src/include/duckdb/execution/index/fixed_size_buffer.hpp
+index 43b2b5646b6..5167957bac9 100644
+--- a/src/include/duckdb/execution/index/fixed_size_buffer.hpp
++++ b/src/include/duckdb/execution/index/fixed_size_buffer.hpp
+@@ -51,6 +51,11 @@ public:
+ 	~FixedSizeBuffer();
+ 
+ private:
++	// start Anybase changes
++	//! Return an independent pin of the current resident bytes, preserving dirty-access semantics.
++	BufferHandle PinForLookup(const bool dirty_p);
++	// end Anybase changes
++
+ 	//! Returns a pointer to the buffer in memory, and calls Deserialize, if the buffer is not in memory.
+ 	//! DEPRECATED. Use segment handles.
+ 	data_ptr_t GetDeprecated(const bool dirty_p = true) {
+diff --git a/src/main/appender.cpp b/src/main/appender.cpp
+index 9e7d944d447..3a5f47def38 100644
+--- a/src/main/appender.cpp
++++ b/src/main/appender.cpp
+@@ -1,3 +1,4 @@
++#include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/main/appender.hpp"
+ 
+ #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+@@ -412,7 +413,11 @@ void BaseAppender::Flush() {
+ 		return;
+ 	}
+ 
++	MergerFlushProfile profile(MergerFlushProfile::Enabled() && dynamic_cast<Merger *>(this) != nullptr,
++	                           collection->Count());
++	MergerProfileScope flush_timer(MergerProfilePhase::FLUSH);
+ 	FlushInternal(*collection);
++	MergerProfileScope reset_timer(MergerProfilePhase::RESET);
+ 	collection->Reset();
+ 	column = 0;
+ }
+diff --git a/src/main/client_context.cpp b/src/main/client_context.cpp
+index 4d62c8ee860..0dee395e05c 100644
+--- a/src/main/client_context.cpp
++++ b/src/main/client_context.cpp
+@@ -1,3 +1,4 @@
++#include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/main/client_context.hpp"
+ 
+ #include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+@@ -1554,7 +1555,9 @@ void ClientContext::Merge(TableDescription &description, DataChunk& chunk,
+ void ClientContext::Merge(TableDescription &description, ColumnDataCollection &collection,
+ 	optional_ptr<const vector<LogicalIndex>> column_ids) {
+ 
++	MergerProfileScope context_timer(MergerProfilePhase::CONTEXT);
+ 	RunFunctionInTransaction([&]() {
++		MergerProfileScope setup_timer(MergerProfilePhase::CONTEXT_SETUP);
+ 		// TODO: Push most of this logic into LocalMerge to align with LocalAppend
+ 		auto &table_entry =
+ 			Catalog::GetEntry<TableCatalogEntry>(*this, INVALID_CATALOG, description.schema, description.table);
+@@ -1620,6 +1623,8 @@ void ClientContext::Merge(TableDescription &description, ColumnDataCollection &c
+ 			}
+ 		}
+ 
++		setup_timer.Finish();
++		MergerProfileScope defaults_timer(MergerProfilePhase::DEFAULTS);
+ 		ExpressionExecutor default_executor(*this, defaults);
+ 		ColumnDataCollection reordered_collection(collection.GetAllocator(), table_types);
+ 		for (auto &c : collection.Chunks()) {
+@@ -1629,6 +1634,7 @@ void ClientContext::Merge(TableDescription &description, ColumnDataCollection &c
+ 			reordered_collection.Append(result_chunk);
+ 		}
+ 
++		defaults_timer.Finish();
+ 		storage.Merge(table_entry, *this, reordered_collection, bound_constraints, conflict_target, set_columns);
+ 	});
+ }
+diff --git a/src/storage/data_table.cpp b/src/storage/data_table.cpp
+index b4896ac83de..6d21d01ba77 100644
+--- a/src/storage/data_table.cpp
++++ b/src/storage/data_table.cpp
+@@ -1,4 +1,7 @@
++#include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/storage/data_table.hpp"
++
++#include <algorithm>
+ #include "duckdb/storage/table/data_table_info.hpp"
+ #include "duckdb/transaction/commit_state.hpp"
+ 
+@@ -1729,6 +1732,7 @@ unique_ptr<TableUpdateState> DataTable::InitializeUpdate(TableCatalogEntry &tabl
+ 
+ void DataTable::Update(TableUpdateState &state, ClientContext &context, Vector &row_ids,
+                        const vector<PhysicalIndex> &column_ids, DataChunk &updates) {
++	MergerProfileScope table_timer(MergerProfilePhase::TABLE_UPDATE);
+ 	D_ASSERT(row_ids.GetType().InternalType() == ROW_TYPE);
+ 	D_ASSERT(column_ids.size() == updates.ColumnCount());
+ 	updates.Verify();
+@@ -1745,7 +1749,10 @@ void DataTable::Update(TableUpdateState &state, ClientContext &context, Vector &
+ 	}
+ 
+ 	// first verify that no constraints are violated
+-	VerifyUpdateConstraints(*state.constraint_state, context, updates, column_ids);
++	{
++		MergerProfileScope timer(MergerProfilePhase::UPDATE_CONSTRAINTS);
++		VerifyUpdateConstraints(*state.constraint_state, context, updates, column_ids);
++	}
+ 
+ 	// now perform the actual update
+ 	Vector max_row_id_vec(Value::BIGINT(MAX_ROW_ID));
+@@ -1926,34 +1933,64 @@ void DataTable::AddIndex(const ColumnList &columns, const vector<LogicalIndex> &
+ }
+ 
+ // start Anybase changes
+-// TODO: should we use a hash table to keep track of this instead?
+ template <bool GLOBAL>
+ static bool CheckForDuplicateTargets(const Vector &row_ids, idx_t count) {
+-	// Insert all rows, if any of the rows has already been updated before, we throw an error
+ 	auto data = FlatVector::GetData<row_t>(row_ids);
++	if (count < 2) {
++		return true;
++	}
++	auto throw_duplicate = []() {
++		throw InvalidInputException(
++		    "ON CONFLICT DO UPDATE can not update the same row twice in the same command. Ensure that no rows "
++		    "proposed for insertion within the same command have duplicate constrained values");
++	};
+ 
+-	// The rowids in the transaction-local ART aren't final yet so we have to separately keep track of the two sets of
+-	// rowids
+-	// Rows that have been updated by a DO UPDATE conflict
+-	unordered_set<row_t> updated_global_rows;
+-	// Rows in the transaction-local storage that have been updated by a DO UPDATE conflict
+-	unordered_set<row_t> updated_local_rows;
+-	unordered_set<row_t> &updated_rows = GLOBAL ? updated_global_rows :updated_local_rows;
+ 	bool is_sorted = true;
+-	for (idx_t i = 0; i < count; i++) {
+-		auto result = updated_rows.insert(data[i]);
+-		if (result.second == false) {
+-			throw InvalidInputException(
+-				"ON CONFLICT DO UPDATE can not update the same row twice in the same command. Ensure that no rows "
+-				"proposed for insertion within the same command have duplicate constrained values");
++	auto minimum = data[0];
++	auto maximum = data[0];
++	for (idx_t i = 1; i < count; i++) {
++		if (data[i - 1] == data[i]) {
++			throw_duplicate();
++		}
++		is_sorted &= data[i - 1] < data[i];
++		minimum = MinValue(minimum, data[i]);
++		maximum = MaxValue(maximum, data[i]);
++	}
++	if (is_sorted) {
++		// Equal neighbors have already been rejected; no tracking allocation is needed.
++		return true;
++	}
++
++	// Normalize to the observed range, including transaction-local row ID offsets.
++	// Unsigned subtraction avoids signed overflow even across the row_t sign boundary.
++	const auto span = uint64_t(maximum) - uint64_t(minimum);
++	const auto word_count = span / 64 + 1;
++	if (word_count <= count) {
++		// Cap bitset storage at eight bytes per input row. Sparse ranges use the
++		// hash-set fallback rather than allocating according to their largest row ID.
++		vector<uint64_t> seen(word_count, 0);
++		auto words = seen.data();
++		for (idx_t i = 0; i < count; i++) {
++			const auto offset = uint64_t(data[i]) - uint64_t(minimum);
++			const auto word_index = offset / 64;
++			const auto mask = uint64_t(1) << (offset % 64);
++			D_ASSERT(word_index < word_count);
++			if (words[word_index] & mask) {
++				throw_duplicate();
++			}
++			words[word_index] |= mask;
+ 		}
+-
+-		if (i > 0 && data[i - 1] > data[i]) {
+-			is_sorted = false;
++	} else {
++		unordered_set<row_t> updated_rows;
++		updated_rows.reserve(count);
++		for (idx_t i = 0; i < count; i++) {
++			if (!updated_rows.insert(data[i]).second) {
++				throw_duplicate();
++			}
+ 		}
+ 	}
+-
+-	return is_sorted;
++	// Global and transaction-local calls retain independent tracking state.
++	return false;
+ }
+ 
+ static vector<LogicalType> GetTypesOfSetColumns(const vector<PhysicalIndex>& set_columns, TableCatalogEntry &table) {
+@@ -1983,13 +2020,19 @@ static idx_t PerformOnConflictAction(ClientContext &context, DataChunk &chunk, T
+ 									 Vector &row_ids, const vector<PhysicalIndex>& set_columns,
+ 									 const vector<unique_ptr<BoundConstraint>> &bound_constraints,
+ 									 const vector<LogicalType> &set_types) {
++	MergerProfileScope action_timer(MergerProfilePhase::ACTION);
+ 	DataChunk update_chunk;
+-	CreateUpdateChunk(context, chunk, table, set_columns, row_ids, update_chunk, set_types);
++	{
++		MergerProfileScope timer(MergerProfilePhase::UPDATE_CHUNK);
++		CreateUpdateChunk(context, chunk, table, set_columns, row_ids, update_chunk, set_types);
++	}
+ 
+ 	auto &data_table = table.GetStorage();
+ 	// Perform the update, using the results of the SET expressions
+ 	if (GLOBAL) {
++		MergerProfileScope init_timer(MergerProfilePhase::UPDATE_INIT);
+ 		auto update_state = data_table.InitializeUpdate(table, context, bound_constraints);
++		init_timer.Finish();
+ 		data_table.Update(*update_state, context, row_ids, set_columns, update_chunk);
+ 	} else {
+ 		auto &local_storage = LocalStorage::Get(context, data_table.db);
+@@ -2005,6 +2048,7 @@ static idx_t PerformOrderedUpdate(TableCatalogEntry &table, ClientContext &conte
+ 								  const vector<PhysicalIndex> &set_columns,
+ 								  Vector &row_ids, DataChunk &conflict_chunk,
+ 								  const vector<LogicalType> &set_types) {
++	MergerProfileScope ordered_timer(MergerProfilePhase::ORDERED);
+ 
+ 	idx_t updated_tuples = 0;
+ 	auto standard_chunk_count = (idx_t) ceil((double) conflict_chunk.size() / STANDARD_VECTOR_SIZE);
+@@ -2026,8 +2070,7 @@ static idx_t PerformOrderedUpdate(TableCatalogEntry &table, ClientContext &conte
+ }
+ 
+ struct GroupedUpdate {
+-	explicit GroupedUpdate() {
+-		count = 0;
++	GroupedUpdate() : count(0) {
+ 	}
+ 
+ 	void Initialize(idx_t size) {
+@@ -2036,32 +2079,38 @@ struct GroupedUpdate {
+ 
+ 	SelectionVector sel;
+ 	idx_t count;
+-	vector<row_t> ids;
+ };
+ 
+ static map<std::tuple<idx_t, idx_t>, GroupedUpdate> GroupUpdatesByRowGroup(DataChunk &conflict_chunk, Vector &row_ids,
+ 																		   const shared_ptr<RowGroupCollection> &row_groups) {
++	MergerProfileScope group_timer(MergerProfilePhase::GROUP);
+ 	D_ASSERT(row_ids.GetType().InternalType() == ROW_TYPE);
+ 
+ 	auto flat_row_ids = FlatVector::GetData<row_t>(row_ids);
+ 	map<std::tuple<idx_t, idx_t>, GroupedUpdate> grouped_updates;
++	// Duplicate targets have already been rejected. Each bucket contains distinct
++	// rows from one storage vector, so it never needs row-group-sized capacity.
++	const auto group_capacity = MinValue<idx_t>(STANDARD_VECTOR_SIZE, conflict_chunk.size());
+ 	for (idx_t i = 0; i < conflict_chunk.size(); i++) {
+ 		auto row_group = row_groups->GetRowGroupByRowNumber(UnsafeNumericCast<idx_t>(flat_row_ids[i]));
+ 		auto rg_index = row_group->GetIndex();
+ 		auto c_index = ((idx_t)flat_row_ids[i] - row_group->GetRowStart()) / STANDARD_VECTOR_SIZE;
+ 		auto key = std::make_tuple(rg_index, c_index);
+ 
+-		if (grouped_updates.find(key) == grouped_updates.end()) {
+-			GroupedUpdate grouped_update;
+-			grouped_update.Initialize(row_group->GetNode().count);
+-			grouped_updates[key] = std::move(grouped_update);
++		// One tree lookup per row. The hint also avoids a second lookup on insertion.
++		auto entry = grouped_updates.lower_bound(key);
++		if (entry == grouped_updates.end() || entry->first != key) {
++			entry = grouped_updates.emplace_hint(entry, key, GroupedUpdate());
++			entry->second.Initialize(group_capacity);
++			if (auto profile = ActiveMergerProfile()) {
++				profile->groups++;
++				profile->selection_slots += group_capacity;
++			}
+ 		}
+ 
+-		auto grouped_update = std::move(grouped_updates[key]);
+-
+-		grouped_update.sel.set_index(grouped_update.count, i);
+-		grouped_update.count++;
+-		grouped_updates[key] = std::move(grouped_update);
++		auto &group = entry->second;
++		D_ASSERT(group.count < group_capacity);
++		group.sel.set_index(group.count++, i);
+ 	}
+ 
+ 	return grouped_updates;
+@@ -2073,11 +2122,28 @@ static idx_t PerformUnOrderedUpdate(TableCatalogEntry &table, ClientContext &con
+ 									const vector<PhysicalIndex> &set_columns,
+ 									Vector &row_ids, DataChunk &conflict_chunk, const shared_ptr<RowGroupCollection> &row_groups,
+ 									const vector<LogicalType> &set_types) {
++	MergerProfileScope unordered_timer(MergerProfilePhase::UNORDERED);
+ 
+ 	idx_t updated_tuples = 0;
+ 	auto grouped_updates = GroupUpdatesByRowGroup(conflict_chunk, row_ids, row_groups);
++	auto row_id_data = FlatVector::GetData<row_t>(row_ids);
+ 
+ 	for (auto &kvp : grouped_updates) {
++		// Sort the shared selection once, before slicing both row IDs and payloads.
++		// Each column (including validity) can then use its existing sorted fast path.
++		MergerProfileScope sort_timer(MergerProfilePhase::GROUP_SORT);
++		auto selection = kvp.second.sel.data();
++		auto selection_end = selection + kvp.second.count;
++		auto compare_rows = [row_id_data](sel_t a, sel_t b) { return row_id_data[a] < row_id_data[b]; };
++		if (!std::is_sorted(selection, selection_end, compare_rows)) {
++			std::sort(selection, selection_end, compare_rows);
++			if (auto profile = ActiveMergerProfile()) {
++				profile->group_sorts++;
++			}
++		} else if (auto profile = ActiveMergerProfile()) {
++			profile->group_sort_fast_paths++;
++		}
++		sort_timer.Finish();
+ 		duckdb::DataChunk data_chunk;
+ 		data_chunk.Initialize(context, conflict_chunk.GetTypes());
+ 		data_chunk.Reference(conflict_chunk);
+@@ -2100,6 +2166,7 @@ static idx_t HandleInsertConflicts(TableCatalogEntry &table, ClientContext &cont
+                                    const vector<LogicalType> &set_types,
+                                    const optional_ptr<shared_ptr<RowGroupCollection>> &row_groups
+                                    ) {
++	MergerProfileScope conflict_timer(GLOBAL ? MergerProfilePhase::GLOBAL_CONFLICTS : MergerProfilePhase::LOCAL_CONFLICTS);
+ 
+ 	auto &local_storage = LocalStorage::Get(context, data_table.db);
+ 	auto local_table_storage = local_storage.GetStorage(table.GetStorage());
+@@ -2108,6 +2175,7 @@ static idx_t HandleInsertConflicts(TableCatalogEntry &table, ClientContext &cont
+ 	ConflictInfo conflict_info(conflict_target);
+ 	ConflictManager conflict_manager(VerifyExistenceType::APPEND, insert_chunk.size(), &conflict_info);
+ 
++	MergerProfileScope probe_timer(MergerProfilePhase::CONFLICT_PROBE);
+ 	if (GLOBAL) {
+ 		auto constraint_state = data_table.InitializeConstraintState(table, bound_constraints);
+ 		data_table.VerifyAppendConstraints(*constraint_state, context, insert_chunk, local_table_storage, &conflict_manager, true);
+@@ -2115,11 +2183,13 @@ static idx_t HandleInsertConflicts(TableCatalogEntry &table, ClientContext &cont
+ 		DataTable::VerifyUniqueIndexes(local_storage.GetIndexes(context, data_table), local_table_storage, insert_chunk, &conflict_manager);
+ 	}
+ 
++	probe_timer.Finish();
+ 	if (!conflict_manager.HasConflicts()) {
+ 		// No conflicts, i.e., no updates.
+ 		return 0;
+ 	}
+ 
++	MergerProfileScope finalize_timer(MergerProfilePhase::CONFLICT_FINALIZE);
+ 	if (GLOBAL) {
+ 		auto &transaction = DuckTransaction::Get(context, table.catalog);
+ 		conflict_manager.FinalizeGlobal(transaction, data_table);
+@@ -2127,6 +2197,7 @@ static idx_t HandleInsertConflicts(TableCatalogEntry &table, ClientContext &cont
+ 		conflict_manager.FinalizeLocal(data_table, local_storage);
+ 	}
+ 
++	finalize_timer.Finish();
+ 	auto &row_ids = conflict_manager.GetRowIds();
+ 	auto conflict_count = conflict_manager.ConflictCount();
+ 	auto &conflict_selection = conflict_manager.GetInvertedSel();
+@@ -2157,7 +2228,9 @@ static idx_t HandleInsertConflicts(TableCatalogEntry &table, ClientContext &cont
+ 	combined_chunk.Reference(conflict_chunk);
+ 	combined_chunk.SetCardinality(conflict_chunk);
+ 
++	MergerProfileScope duplicate_timer(MergerProfilePhase::DUPLICATES);
+ 	auto is_sorted = CheckForDuplicateTargets<GLOBAL>(row_ids, combined_chunk.size());
++	duplicate_timer.Finish();
+ 
+ 	idx_t updated_tuples = 0;
+ 
+@@ -2218,10 +2291,14 @@ static void AppendInsertChunks(TableCatalogEntry &table, ClientContext &context,
+ 
+ void DataTable::Merge(TableCatalogEntry &table, ClientContext &context, ColumnDataCollection &collection, const vector<unique_ptr<BoundConstraint>> &bound_constraints,
+                            const unordered_set<column_t> &conflict_target, const vector<PhysicalIndex> &set_columns) {
++	MergerProfileScope storage_timer(MergerProfilePhase::STORAGE);
++	MergerProfileScope init_timer(MergerProfilePhase::APPEND_INIT);
+ 	LocalAppendState append_state;
+ 	auto &storage = table.GetStorage();
+ 	storage.InitializeLocalAppend(append_state, table, context, bound_constraints);
+ 
++	init_timer.Finish();
++	MergerProfileScope coalesce_timer(MergerProfilePhase::COALESCE);
+ 	DataChunk insert_chunk;
+ 	insert_chunk.Initialize(context, collection.Types(), collection.Count());
+ 	for (auto &chunk : collection.Chunks()) {
+@@ -2233,9 +2310,13 @@ void DataTable::Merge(TableCatalogEntry &table, ClientContext &context, ColumnDa
+ 		}
+ 	}
+ 
++	coalesce_timer.Finish();
+ 	auto set_types = GetTypesOfSetColumns(set_columns, table);
+ 	OnConflictHandling(table, context, insert_chunk, bound_constraints, conflict_target, set_columns, set_types, row_groups);
++	MergerProfileScope insert_timer(MergerProfilePhase::INSERTS);
+ 	AppendInsertChunks(table, context, storage, insert_chunk, append_state);
++	insert_timer.Finish();
++	MergerProfileScope finalize_timer(MergerProfilePhase::APPEND_FINALIZE);
+ 	storage.FinalizeLocalAppend(append_state);
+ }
+ 
+diff --git a/src/storage/table/column_data.cpp b/src/storage/table/column_data.cpp
+index e4ab2ad9034..7bbb07ee478 100644
+--- a/src/storage/table/column_data.cpp
++++ b/src/storage/table/column_data.cpp
+@@ -1,3 +1,4 @@
++#include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/storage/table/column_data.hpp"
+ #include "duckdb/common/exception/transaction_exception.hpp"
+ #include "duckdb/function/compression_function.hpp"
+@@ -588,9 +589,13 @@ idx_t ColumnData::FetchUpdateData(ColumnScanState &state, row_t *row_ids, Vector
+ 
+ void ColumnData::Update(TransactionData transaction, DataTable &data_table, idx_t column_index, Vector &update_vector,
+                         row_t *row_ids, idx_t update_count, idx_t row_group_start) {
++	MergerProfileScope profile_timer(MergerProfilePhase::COLUMN_UPDATE);
+ 	Vector base_vector(type);
+ 	ColumnScanState state(nullptr);
+-	FetchUpdateData(state, row_ids, base_vector, row_group_start);
++	{
++		MergerProfileScope fetch_timer(MergerProfilePhase::FETCH_BASE);
++		FetchUpdateData(state, row_ids, base_vector, row_group_start);
++	}
+ 
+ 	UpdateInternal(transaction, data_table, column_index, update_vector, row_ids, update_count, base_vector,
+ 	               row_group_start);
+diff --git a/src/storage/table/row_group.cpp b/src/storage/table/row_group.cpp
+index d9b9a2a5e8b..19456ac7634 100644
+--- a/src/storage/table/row_group.cpp
++++ b/src/storage/table/row_group.cpp
+@@ -1,3 +1,4 @@
++#include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/storage/table/row_group.hpp"
+ #include "duckdb/transaction/commit_state.hpp"
+ 
+@@ -1036,6 +1037,7 @@ void RowGroup::CleanupAppend(transaction_t lowest_transaction, idx_t start, idx_
+ // start Anybase changes
+ void RowGroup::Update(TransactionData transaction, DataTable &data_table, DataChunk &update_chunk, row_t *ids,
+                       idx_t offset, idx_t count, const vector<PhysicalIndex> &column_ids, idx_t row_group_start) {
++	MergerProfileScope profile_timer(MergerProfilePhase::ROW_UPDATE);
+ #ifdef DEBUG
+ 	for (size_t i = offset; i < offset + count; i++) {
+ 		D_ASSERT(ids[i] >= row_t(row_group_start) && ids[i] < row_t(row_group_start + this->count));
+diff --git a/src/storage/table/row_group_collection.cpp b/src/storage/table/row_group_collection.cpp
+index c4020c8680c..46681628b7c 100644
+--- a/src/storage/table/row_group_collection.cpp
++++ b/src/storage/table/row_group_collection.cpp
+@@ -1,3 +1,4 @@
++#include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/storage/table/row_group_collection.hpp"
+ #include "duckdb/transaction/commit_state.hpp"
+ 
+@@ -836,6 +837,7 @@ optional_ptr<SegmentNode<RowGroup>> RowGroupCollection::NextUpdateRowGroup(RowGr
+ // start Anybase changes
+ void RowGroupCollection::Update(TransactionData transaction, DataTable &data_table, row_t *ids,
+ 								const vector<PhysicalIndex> &column_ids, DataChunk &updates) {
++	MergerProfileScope profile_timer(MergerProfilePhase::ROW_GROUP_UPDATE);
+ 	D_ASSERT(updates.size() >= 1);
+ 	idx_t pos = 0;
+ 	auto row_groups = GetRowGroups();
+diff --git a/src/storage/table/standard_column_data.cpp b/src/storage/table/standard_column_data.cpp
+index cad3a81c591..0b008502f7c 100644
+--- a/src/storage/table/standard_column_data.cpp
++++ b/src/storage/table/standard_column_data.cpp
+@@ -1,3 +1,4 @@
++#include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/storage/table/standard_column_data.hpp"
+ #include "duckdb/storage/table/scan_state.hpp"
+ #include "duckdb/storage/table/update_segment.hpp"
+@@ -152,12 +153,15 @@ idx_t StandardColumnData::Fetch(ColumnScanState &state, row_t row_id, Vector &re
+ 
+ void StandardColumnData::Update(TransactionData transaction, DataTable &data_table, idx_t column_index,
+                                 Vector &update_vector, row_t *row_ids, idx_t update_count, idx_t row_group_start) {
++	MergerProfileScope column_timer(MergerProfilePhase::COLUMN_UPDATE);
+ 	ColumnScanState standard_state(nullptr);
+ 	ColumnScanState validity_state(nullptr);
+ 	Vector base_vector(type);
+ 
++	MergerProfileScope fetch_timer(MergerProfilePhase::FETCH_BASE);
+ 	FetchUpdateData(standard_state, row_ids, base_vector, row_group_start);
+ 	validity->FetchUpdateData(validity_state, row_ids, base_vector, row_group_start);
++	fetch_timer.Finish();
+ 
+ 	UpdateInternal(transaction, data_table, column_index, update_vector, row_ids, update_count, base_vector,
+ 	               row_group_start);
+diff --git a/src/storage/table/update_segment.cpp b/src/storage/table/update_segment.cpp
+index 1411dab736c..1374cf199f1 100644
+--- a/src/storage/table/update_segment.cpp
++++ b/src/storage/table/update_segment.cpp
+@@ -1,3 +1,4 @@
++#include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/storage/table/update_segment.hpp"
+ 
+ #include "duckdb/common/exception/transaction_exception.hpp"
+@@ -1231,9 +1232,15 @@ static idx_t SortSelectionVector(SelectionVector &sel, idx_t count, row_t *ids)
+ 		}
+ 	}
+ 	if (is_sorted) {
++		if (auto profile = ActiveMergerProfile()) {
++			profile->segment_sort_fast_paths++;
++		}
+ 		// already sorted: bailout
+ 		return count;
+ 	}
++	if (auto profile = ActiveMergerProfile()) {
++		profile->segment_sorts++;
++	}
+ 	// not sorted: need to sort the selection vector
+ 	SelectionVector sorted_sel(count);
+ 	for (idx_t i = 0; i < count; i++) {
+@@ -1287,6 +1294,7 @@ void UpdateSegment::InitializeUpdateInfo(idx_t vector_idx) {
+ 
+ void UpdateSegment::Update(TransactionData transaction, DataTable &data_table, idx_t column_index, Vector &update_p,
+                            row_t *ids, idx_t count, Vector &base_data, idx_t row_group_start) {
++	MergerProfileScope profile_timer(MergerProfilePhase::SEGMENT_UPDATE);
+ 	// obtain an exclusive lock
+ 	auto write_lock = lock.GetExclusiveLock();
+ 
+@@ -1296,6 +1304,7 @@ void UpdateSegment::Update(TransactionData transaction, DataTable &data_table, i
+ 	// update statistics
+ 	SelectionVector sel;
+ 	{
++		MergerProfileScope stats_timer(MergerProfilePhase::UPDATE_STATS);
+ 		lock_guard<mutex> stats_guard(stats_lock);
+ 		count = statistics_update_function(this, stats, update_format, count, sel);
+ 	}
+@@ -1307,7 +1316,10 @@ void UpdateSegment::Update(TransactionData transaction, DataTable &data_table, i
+ 	// this is usually the case for "standard" queries (e.g. UPDATE tbl SET x=bla WHERE cond)
+ 	// however, for more exotic queries involving e.g. cross products/joins this might not be the case
+ 	// hence we explicitly check here if the ids are sorted and, if not, sort + duplicate eliminate them
+-	count = SortSelectionVector(sel, count, ids);
++	{
++		MergerProfileScope sort_timer(MergerProfilePhase::SORT_IDS);
++		count = SortSelectionVector(sel, count, ids);
++	}
+ 	D_ASSERT(count > 0);
+ 
+ 	// get the vector index based on the first id

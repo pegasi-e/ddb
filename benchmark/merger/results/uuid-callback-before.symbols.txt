@@ -1,0 +1,8 @@
+objdump --macho --indirect-symbols build/release/src/libduckdb.dylib
+Relevant allocation/deallocation symbols:
+0x0000000001b75b2c 108196 __ZdlPv
+0x0000000001b75b50 108199 __Znwm
+0x0000000001b75b5c 108200 __ZnwmRKSt9nothrow_t
+0x0000000001f6fd18 108196 __ZdlPv
+0x0000000001f6fd30 108199 __Znwm
+0x0000000001f6fd38 108200 __ZnwmRKSt9nothrow_t

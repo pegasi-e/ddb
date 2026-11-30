@@ -1,0 +1,54 @@
+{
+  "control_append_ms": {
+    "before": {
+      "mean": 726.17122258,
+      "median": 689.1019584999999,
+      "min": 644.187917,
+      "max": 1110.94525,
+      "p90": 832.5961494000002,
+      "p95": 971.19537255,
+      "p99": 1053.5200880799998
+    },
+    "after": {
+      "mean": 666.60493336,
+      "median": 617.18525,
+      "min": 579.903042,
+      "max": 982.245083,
+      "p90": 861.2468964,
+      "p95": 897.3285374999999,
+      "p99": 972.1922836699999
+    },
+    "median_reduction_percent": 10.436294312171793
+  },
+  "combined_sorting_ms": {
+    "before": {
+      "mean": 110.90051818,
+      "median": 98.3745555,
+      "min": 95.588235,
+      "max": 244.090199,
+      "p95": 176.51967284999992,
+      "p99": 242.2378814
+    },
+    "after": {
+      "mean": 25.09368082,
+      "median": 23.817562,
+      "min": 23.37315,
+      "max": 45.085418,
+      "p95": 31.70053045,
+      "p99": 41.77964671999999
+    },
+    "mean_reduction_percent": 77.37280110876395
+  },
+  "actual_sorts_per_flush": {
+    "before": 19536,
+    "after": 1221,
+    "reduction_percent": 93.75
+  },
+  "regression_test": {
+    "file": "test/appender/test_merger_grouping.cpp",
+    "sha256": "dbf9d98563da24cf8e685e396dc5c16081a6ac0c905a571d494f4a150be51b21",
+    "assertions": 36,
+    "sections": 2,
+    "passed": true
+  }
+}

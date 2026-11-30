@@ -1,0 +1,669 @@
+--- a/src/include/duckdb/common/merger_profile.hpp
++++ b/src/include/duckdb/common/merger_profile.hpp
+@@ -89,6 +89,9 @@
+ 	uint64_t effective_empty_calls = 0;
+ 	uint64_t rebuilt_base_rows = 0, captured_undo_rows = 0;
+ 	uint64_t rebuilt_base_bytes = 0, captured_undo_bytes = 0;
++	uint64_t update_state_creations = 0, group_range_resolutions = 0;
++	uint64_t fetch_buffer_allocations = 0, fetch_buffer_reuses = 0;
++	uint64_t fetch_scan_resumes = 0, fetch_scan_resets = 0;
+ };
+ 
+ class MergerProfileScope {
+@@ -176,7 +179,10 @@
+ 		             "\"merge_input_rows\":%llu,\"merge_base_rows\":%llu,\"merge_undo_rows\":%llu,"
+ 		             "\"numeric_merges\":%llu,\"validity_merges\":%llu,\"string_merges\":%llu,"
+ 		             "\"effective_empty_calls\":%llu,\"rebuilt_base_rows\":%llu,\"captured_undo_rows\":%llu,"
+-		             "\"rebuilt_base_bytes\":%llu,\"captured_undo_bytes\":%llu}}\n",
++		             "\"rebuilt_base_bytes\":%llu,\"captured_undo_bytes\":%llu},"
++		             "\"merger_counters\":{\"update_state_creations\":%llu,\"group_range_resolutions\":%llu,"
++		             "\"fetch_buffer_allocations\":%llu,\"fetch_buffer_reuses\":%llu,"
++		             "\"fetch_scan_resumes\":%llu,\"fetch_scan_resets\":%llu}}\n",
+ 		             static_cast<unsigned long long>(data.initial_base_nodes),
+ 		             static_cast<unsigned long long>(data.merged_base_nodes),
+ 		             static_cast<unsigned long long>(data.dense_base_nodes),
+@@ -192,7 +198,13 @@
+ 		             static_cast<unsigned long long>(data.rebuilt_base_rows),
+ 		             static_cast<unsigned long long>(data.captured_undo_rows),
+ 		             static_cast<unsigned long long>(data.rebuilt_base_bytes),
+-		             static_cast<unsigned long long>(data.captured_undo_bytes));
++		             static_cast<unsigned long long>(data.captured_undo_bytes),
++		             static_cast<unsigned long long>(data.update_state_creations),
++		             static_cast<unsigned long long>(data.group_range_resolutions),
++		             static_cast<unsigned long long>(data.fetch_buffer_allocations),
++		             static_cast<unsigned long long>(data.fetch_buffer_reuses),
++		             static_cast<unsigned long long>(data.fetch_scan_resumes),
++		             static_cast<unsigned long long>(data.fetch_scan_resets));
+ 	}
+ private:
+ 	bool enabled;
+--- a/src/include/duckdb/storage/table/column_data.hpp
++++ b/src/include/duckdb/storage/table/column_data.hpp
+@@ -240,6 +240,10 @@
+ 	void UpdateInternal(TransactionData transaction, DataTable &data_table, idx_t column_index, Vector &update_vector,
+ 	                    row_t *row_ids, idx_t update_count, Vector &base_vector, idx_t row_group_start);
+ 	idx_t FetchUpdateData(ColumnScanState &state, row_t *row_ids, Vector &base_vector, idx_t row_group_start);
++	// start Anybase changes
++	idx_t FetchUpdateData(ColumnScanState &state, row_t *row_ids, Vector &base_vector, idx_t row_group_start,
++	                     shared_ptr<ColumnSegment> &cached_segment);
++	// end Anybase changes
+ 
+ 	idx_t GetVectorCount(idx_t vector_index) const;
+ 
+--- a/src/storage/data_table.cpp
++++ b/src/storage/data_table.cpp
+@@ -1,5 +1,8 @@
+ #include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/storage/data_table.hpp"
++// start Anybase changes
++#include "duckdb/storage/table/merger_fetch_state.hpp"
++// end Anybase changes
+ #include "duckdb/storage/table/data_table_info.hpp"
+ #include "duckdb/transaction/commit_state.hpp"
+ 
+@@ -604,6 +607,20 @@
+ 
+ static void VerifyCheckConstraint(ClientContext &context, TableCatalogEntry &table, Expression &expr, DataChunk &chunk,
+                                   CheckConstraint &check) {
++	// start Anybase changes
++	// Expression intermediates have standard vector capacity, unlike Merger input batches.
++	if (chunk.size() > STANDARD_VECTOR_SIZE) {
++		DataChunk part;
++		part.InitializeEmpty(chunk.GetTypes());
++		for (idx_t offset = 0; offset < chunk.size(); offset += STANDARD_VECTOR_SIZE) {
++			auto count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, chunk.size() - offset);
++			part.Reference(chunk);
++			part.Slice(offset, count);
++			VerifyCheckConstraint(context, table, expr, part, check);
++		}
++		return;
++	}
++	// end Anybase changes
+ 	ExpressionExecutor executor(context, expr);
+ 	Vector result(LogicalType::INTEGER);
+ 	try {
+@@ -1753,6 +1770,35 @@
+ 		VerifyUpdateConstraints(*state.constraint_state, context, updates, column_ids);
+ 	}
+ 
++	// start Anybase changes
++	bool use_global_rows = state.merger_global_rows;
++	if (use_global_rows) {
++		row_ids.Flatten(count);
++		auto ids = FlatVector::GetData<row_t>(row_ids);
++		for (idx_t i = 0; i < count; i++) {
++			if (ids[i] >= MAX_ROW_ID) {
++				use_global_rows = false;
++				break;
++			}
++		}
++	}
++	if (use_global_rows) {
++		// Merger has already separated global rows; retain all constraint checks above.
++		updates.Flatten();
++		row_ids.Flatten(count);
++		auto ids = FlatVector::GetData<row_t>(row_ids);
++#ifdef DEBUG
++		for (idx_t i = 0; i < count; i++) {
++			D_ASSERT(ids[i] >= 0 && ids[i] < MAX_ROW_ID);
++		}
++#endif
++		auto &transaction = DuckTransaction::Get(context, db);
++		transaction.ModifyTable(*this);
++		row_groups->Update(transaction, *this, ids, column_ids, updates);
++		return;
++	}
++	// end Anybase changes
++
+ 	// now perform the actual update
+ 	Vector max_row_id_vec(Value::BIGINT(MAX_ROW_ID));
+ 	Vector row_ids_slice(LogicalType::BIGINT);
+@@ -2005,22 +2051,28 @@
+ 							  const vector<LogicalType> &set_types) {
+ 
+ 	D_ASSERT(table.GetColumns().Physical().Size() == chunk.ColumnCount());
+-	auto update_types = GetTypesOfSetColumns(set_columns, table);
+-	update_chunk.Initialize(context, set_types, chunk.size());
++	if (update_chunk.ColumnCount() == 0) {
++		update_chunk.InitializeEmpty(set_types);
++	}
+ 	for (idx_t i = 0; i < set_columns.size(); i++) {
+ 		update_chunk.data[i].Reference(chunk.data[set_columns[i].index]);
+ 	}
+ 
+ 	update_chunk.SetCardinality(chunk);
+ }
++
++struct MergerUpdateState {
++	unique_ptr<TableUpdateState> table_state;
++	DataChunk update_chunk;
++};
+ 
+ template <bool GLOBAL>
+ static idx_t PerformOnConflictAction(ClientContext &context, DataChunk &chunk, TableCatalogEntry &table,
+ 									 Vector &row_ids, const vector<PhysicalIndex>& set_columns,
+ 									 const vector<unique_ptr<BoundConstraint>> &bound_constraints,
+-									 const vector<LogicalType> &set_types) {
++									 const vector<LogicalType> &set_types, MergerUpdateState &state) {
+ 	MergerProfileScope action_timer(MergerProfilePhase::ACTION);
+-	DataChunk update_chunk;
++	auto &update_chunk = state.update_chunk;
+ 	{
+ 		MergerProfileScope timer(MergerProfilePhase::UPDATE_CHUNK);
+ 		CreateUpdateChunk(context, chunk, table, set_columns, row_ids, update_chunk, set_types);
+@@ -2030,9 +2082,13 @@
+ 	// Perform the update, using the results of the SET expressions
+ 	if (GLOBAL) {
+ 		MergerProfileScope init_timer(MergerProfilePhase::UPDATE_INIT);
+-		auto update_state = data_table.InitializeUpdate(table, context, bound_constraints);
++		if (!state.table_state) {
++			if (auto profile = ActiveMergerProfile()) profile->update_state_creations++;
++			state.table_state = data_table.InitializeUpdate(table, context, bound_constraints);
++			state.table_state->merger_global_rows = true;
++		}
+ 		init_timer.Finish();
+-		data_table.Update(*update_state, context, row_ids, set_columns, update_chunk);
++		data_table.Update(*state.table_state, context, row_ids, set_columns, update_chunk);
+ 	} else {
+ 		auto &local_storage = LocalStorage::Get(context, data_table.db);
+ 		// Perform the update, using the results of the SET expressions
+@@ -2049,20 +2105,21 @@
+ 								  const vector<LogicalType> &set_types) {
+ 	MergerProfileScope ordered_timer(MergerProfilePhase::ORDERED);
+ 
++	MergerUpdateState state;
++	DataChunk data_chunk;
++	data_chunk.InitializeEmpty(conflict_chunk.GetTypes());
+ 	idx_t updated_tuples = 0;
+ 	auto standard_chunk_count = (idx_t) ceil((double) conflict_chunk.size() / STANDARD_VECTOR_SIZE);
+ 	for (idx_t i = 0; i < standard_chunk_count; i++) {
+ 		auto chunk_size = std::min<idx_t>(conflict_chunk.size() - updated_tuples, STANDARD_VECTOR_SIZE);
+ 		auto offset = i * STANDARD_VECTOR_SIZE;
+-		DataChunk data_chunk;
+-		data_chunk.Initialize(context, conflict_chunk.GetTypes());
+ 		data_chunk.Reference(conflict_chunk);
+ 		data_chunk.Slice(offset, chunk_size);
+ 
+ 		Vector group_row_ids(row_ids);
+ 		group_row_ids.Slice(row_ids, offset, offset + chunk_size);
+ 
+-		updated_tuples += PerformOnConflictAction<GLOBAL>(context, data_chunk, table, group_row_ids, set_columns, bound_constraints, set_types);
++		updated_tuples += PerformOnConflictAction<GLOBAL>(context, data_chunk, table, group_row_ids, set_columns, bound_constraints, set_types, state);
+ 	}
+ 
+ 	return updated_tuples;
+@@ -2080,38 +2137,60 @@
+ 	idx_t count;
+ };
+ 
+-static map<std::tuple<idx_t, idx_t>, GroupedUpdate> GroupUpdatesByRowGroup(DataChunk &conflict_chunk, Vector &row_ids,
+-																		   const shared_ptr<RowGroupCollection> &row_groups) {
++struct GroupedRowGroup {
++	GroupedRowGroup(idx_t start_p, idx_t end_p) : start(start_p), end(end_p) {
++		buckets.resize((end - start + STANDARD_VECTOR_SIZE - 1) / STANDARD_VECTOR_SIZE);
++	}
++	idx_t start;
++	idx_t end;
++	vector<GroupedUpdate> buckets;
++};
++
++static map<idx_t, GroupedRowGroup> GroupUpdatesByRowGroup(DataChunk &conflict_chunk, Vector &row_ids,
++                                                       const shared_ptr<RowGroupCollection> &row_groups) {
+ 	MergerProfileScope group_timer(MergerProfilePhase::GROUP);
+ 	D_ASSERT(row_ids.GetType().InternalType() == ROW_TYPE);
+-
+ 	auto flat_row_ids = FlatVector::GetData<row_t>(row_ids);
+-	map<std::tuple<idx_t, idx_t>, GroupedUpdate> grouped_updates;
+-	// Duplicate targets have already been rejected. Each bucket contains distinct
+-	// rows from one storage vector, so it never needs row-group-sized capacity.
++	map<idx_t, GroupedRowGroup> grouped_updates;
++	// Only resolve touched row groups. Cache their actual ranges, including partial groups.
++	map<idx_t, GroupedRowGroup *> ranges;
+ 	const auto group_capacity = MinValue<idx_t>(STANDARD_VECTOR_SIZE, conflict_chunk.size());
+ 	for (idx_t i = 0; i < conflict_chunk.size(); i++) {
+-		auto row_group = row_groups->GetRowGroupByRowNumber(UnsafeNumericCast<idx_t>(flat_row_ids[i]));
+-		auto rg_index = row_group->GetIndex();
+-		auto c_index = ((idx_t)flat_row_ids[i] - row_group->GetRowStart()) / STANDARD_VECTOR_SIZE;
+-		auto key = std::make_tuple(rg_index, c_index);
+-
+-		// One tree lookup per row. The hint also avoids a second lookup on insertion.
+-		auto entry = grouped_updates.lower_bound(key);
+-		if (entry == grouped_updates.end() || entry->first != key) {
+-			entry = grouped_updates.emplace_hint(entry, key, GroupedUpdate());
+-			entry->second.Initialize(group_capacity);
++		auto row = UnsafeNumericCast<idx_t>(flat_row_ids[i]);
++		GroupedRowGroup *group = nullptr;
++		auto range = ranges.upper_bound(row);
++		if (range != ranges.begin()) {
++			--range;
++			if (row < range->second->end) {
++				group = range->second;
++			}
++		}
++		if (!group) {
++			if (auto profile = ActiveMergerProfile()) profile->group_range_resolutions++;
++			auto row_group = row_groups->GetRowGroupByRowNumber(row);
++			auto start = row_group->GetRowStart();
++			auto end = start + row_group->GetNode().count;
++			auto entry = grouped_updates.find(row_group->GetIndex());
++			if (entry == grouped_updates.end()) {
++				entry = grouped_updates.emplace(row_group->GetIndex(), GroupedRowGroup(start, end)).first;
++			} else if (end > entry->second.end) {
++				entry->second.end = end;
++				entry->second.buckets.resize((end - start + STANDARD_VECTOR_SIZE - 1) / STANDARD_VECTOR_SIZE);
++			}
++			group = &entry->second;
++			ranges[start] = group;
++		}
++		auto &bucket = group->buckets[(row - group->start) / STANDARD_VECTOR_SIZE];
++		if (!bucket.count) {
++			bucket.Initialize(group_capacity);
+ 			if (auto profile = ActiveMergerProfile()) {
+ 				profile->groups++;
+ 				profile->selection_slots += group_capacity;
+ 			}
+ 		}
+-
+-		auto &group = entry->second;
+-		D_ASSERT(group.count < group_capacity);
+-		group.sel.set_index(group.count++, i);
+-	}
+-
++		D_ASSERT(bucket.count < group_capacity);
++		bucket.sel.set_index(bucket.count++, i);
++	}
+ 	return grouped_updates;
+ }
+ 
+@@ -2123,36 +2202,42 @@
+ 									const vector<LogicalType> &set_types) {
+ 	MergerProfileScope unordered_timer(MergerProfilePhase::UNORDERED);
+ 
++	MergerUpdateState state;
++	DataChunk data_chunk;
++	data_chunk.InitializeEmpty(conflict_chunk.GetTypes());
+ 	idx_t updated_tuples = 0;
+ 	auto grouped_updates = GroupUpdatesByRowGroup(conflict_chunk, row_ids, row_groups);
+ 	auto row_id_data = FlatVector::GetData<row_t>(row_ids);
+ 
+-	for (auto &kvp : grouped_updates) {
+-		// Sort the shared selection once, before slicing both row IDs and payloads.
+-		// Each column (including validity) can then use its existing sorted fast path.
+-		MergerProfileScope sort_timer(MergerProfilePhase::GROUP_SORT);
+-		auto selection = kvp.second.sel.data();
+-		auto selection_end = selection + kvp.second.count;
+-		auto compare_rows = [row_id_data](sel_t a, sel_t b) { return row_id_data[a] < row_id_data[b]; };
+-		if (!std::is_sorted(selection, selection_end, compare_rows)) {
+-			std::sort(selection, selection_end, compare_rows);
+-			if (auto profile = ActiveMergerProfile()) {
+-				profile->group_sorts++;
+-			}
+-		} else if (auto profile = ActiveMergerProfile()) {
+-			profile->group_sort_fast_paths++;
+-		}
+-		sort_timer.Finish();
+-		duckdb::DataChunk data_chunk;
+-		data_chunk.Initialize(context, conflict_chunk.GetTypes());
+-		data_chunk.Reference(conflict_chunk);
+-		data_chunk.Slice(kvp.second.sel, kvp.second.count);
+-
+-		auto row_group_ids = Vector(row_ids);
+-		row_group_ids.Slice(kvp.second.sel, kvp.second.count);
+-
+-		updated_tuples += PerformOnConflictAction<GLOBAL>(context, data_chunk, table, row_group_ids,
+-														  set_columns, bound_constraints, set_types);
++	for (auto &row_group : grouped_updates) {
++		for (auto &group : row_group.second.buckets) {
++			if (!group.count) {
++				continue;
++			}
++			// Sort the shared selection once, before slicing both row IDs and payloads.
++			// Each column (including validity) can then use its existing sorted fast path.
++			MergerProfileScope sort_timer(MergerProfilePhase::GROUP_SORT);
++			auto selection = group.sel.data();
++			auto selection_end = selection + group.count;
++			auto compare_rows = [row_id_data](sel_t a, sel_t b) { return row_id_data[a] < row_id_data[b]; };
++			if (!std::is_sorted(selection, selection_end, compare_rows)) {
++				std::sort(selection, selection_end, compare_rows);
++				if (auto profile = ActiveMergerProfile()) {
++					profile->group_sorts++;
++				}
++			} else if (auto profile = ActiveMergerProfile()) {
++				profile->group_sort_fast_paths++;
++			}
++			sort_timer.Finish();
++			data_chunk.Reference(conflict_chunk);
++			data_chunk.Slice(group.sel, group.count);
++
++			auto row_group_ids = Vector(row_ids);
++			row_group_ids.Slice(group.sel, group.count);
++
++			updated_tuples += PerformOnConflictAction<GLOBAL>(context, data_chunk, table, row_group_ids,
++															  set_columns, bound_constraints, set_types, state);
++		}
+ 	}
+ 
+ 	return updated_tuples;
+@@ -2206,7 +2291,7 @@
+ 	DataChunk combined_chunk; // contains conflict_chunk + scan_chunk (wide)
+ 
+ 	// Filter out everything but the conflicting rows
+-	conflict_chunk.Initialize(context, insert_chunk.GetTypes());
++	conflict_chunk.InitializeEmpty(insert_chunk.GetTypes());
+ 	conflict_chunk.Reference(insert_chunk);
+ 	conflict_chunk.Slice(conflict_selection, conflict_count);
+ 	conflict_chunk.SetCardinality(conflict_count);
+@@ -2223,7 +2308,7 @@
+ 	// End CDC changes
+ 
+ 	// We have not scanned the initial table, so we can just duplicate the initial chunk
+-	combined_chunk.Initialize(context, conflict_chunk.GetTypes());
++	combined_chunk.InitializeEmpty(conflict_chunk.GetTypes());
+ 	combined_chunk.Reference(conflict_chunk);
+ 	combined_chunk.SetCardinality(conflict_chunk);
+ 
+@@ -2234,7 +2319,8 @@
+ 	idx_t updated_tuples = 0;
+ 
+ 	if (!set_types.empty()) {
+-		if (is_sorted || row_groups == nullptr) {
++		// The supplied collection describes committed storage, never local row-ID ranges.
++		if (!GLOBAL || is_sorted || row_groups == nullptr) {
+ 			// fast path for sorted updates
+ 			updated_tuples = PerformOrderedUpdate<GLOBAL>(table, context, bound_constraints, set_columns, row_ids,
+ 														  combined_chunk, set_types);
+@@ -2310,6 +2396,7 @@
+ 	}
+ 
+ 	coalesce_timer.Finish();
++	MergerFetchScope fetch_scope(storage);
+ 	auto set_types = GetTypesOfSetColumns(set_columns, table);
+ 	OnConflictHandling(table, context, insert_chunk, bound_constraints, conflict_target, set_columns, set_types, row_groups);
+ 	MergerProfileScope insert_timer(MergerProfilePhase::INSERTS);
+--- a/src/storage/table/column_data.cpp
++++ b/src/storage/table/column_data.cpp
+@@ -586,6 +586,50 @@
+ 	base_vector.Flatten(fetch_count);
+ 	return fetch_count;
+ }
++
++// start Anybase changes
++idx_t ColumnData::FetchUpdateData(ColumnScanState &state, row_t *row_ids, Vector &base_vector, idx_t row_group_start,
++                                 shared_ptr<ColumnSegment> &cached_segment) {
++	if (row_ids[0] < UnsafeNumericCast<row_t>(row_group_start)) {
++		throw InternalException("ColumnData::FetchUpdateData out of range");
++	}
++	auto row = UnsafeNumericCast<idx_t>(row_ids[0] - UnsafeNumericCast<row_t>(row_group_start));
++	if (row > count) {
++		throw InternalException("ColumnData::Fetch - row_id out of range");
++	}
++	auto offset = row / STANDARD_VECTOR_SIZE * STANDARD_VECTOR_SIZE;
++	optional_ptr<SegmentNode<ColumnSegment>> segment;
++	shared_ptr<ColumnSegment> owner;
++	{
++		auto l = data.Lock();
++		segment = data.GetSegment(l, offset);
++		owner = segment->ReferenceNode();
++	}
++	// Refresh the tree node every call. The shared segment identity prevents stale/ABA reuse.
++	if (!state.initialized || cached_segment != owner || state.internal_index > offset) {
++		if (auto profile = ActiveMergerProfile()) profile->fetch_scan_resets++;
++		state.scan_state.reset();
++		state.previous_states.clear();
++		state.initialized = false;
++		state.internal_index = segment->GetRowStart();
++	} else if (auto profile = ActiveMergerProfile()) {
++		profile->fetch_scan_resumes++;
++	}
++	state.current = segment;
++	state.offset_in_column = offset;
++	cached_segment = std::move(owner);
++	auto fetch_count = ScanVector(state, base_vector, STANDARD_VECTOR_SIZE, ScanVectorType::SCAN_FLAT_VECTOR);
++	base_vector.Flatten(fetch_count);
++	// Crossing segments uses the original scanner; start afresh on the next fetch.
++	if (state.current.get() != segment.get()) {
++		state.scan_state.reset();
++		state.previous_states.clear();
++		state.initialized = false;
++		cached_segment.reset();
++	}
++	return fetch_count;
++}
++// end Anybase changes
+ 
+ void ColumnData::Update(TransactionData transaction, DataTable &data_table, idx_t column_index, Vector &update_vector,
+                         row_t *row_ids, idx_t update_count, idx_t row_group_start) {
+--- a/src/storage/table/standard_column_data.cpp
++++ b/src/storage/table/standard_column_data.cpp
+@@ -1,5 +1,8 @@
+ #include "duckdb/common/merger_profile.hpp"
+ #include "duckdb/storage/table/standard_column_data.hpp"
++// start Anybase changes
++#include "duckdb/storage/table/merger_fetch_state.hpp"
++// end Anybase changes
+ #include "duckdb/storage/table/scan_state.hpp"
+ #include "duckdb/storage/table/update_segment.hpp"
+ #include "duckdb/storage/table/append_state.hpp"
+@@ -154,6 +157,22 @@
+ void StandardColumnData::Update(TransactionData transaction, DataTable &data_table, idx_t column_index,
+                                 Vector &update_vector, row_t *row_ids, idx_t update_count, idx_t row_group_start) {
+ 	MergerProfileScope column_timer(MergerProfilePhase::COLUMN_UPDATE);
++	// start Anybase changes
++	auto scope = MergerFetchScope::Current();
++	if (scope && &scope->table == &data_table && GetDataType() == ColumnDataType::MAIN_TABLE &&
++	    type.InternalType() != PhysicalType::VARCHAR) {
++		auto &state = scope->Get(*this, column_index, type);
++		MergerProfileScope fetch_timer(MergerProfilePhase::FETCH_BASE);
++		FetchUpdateData(state.standard, row_ids, state.base, row_group_start, state.standard_segment);
++		validity->FetchUpdateData(state.validity, row_ids, state.base, row_group_start, state.validity_segment);
++		fetch_timer.Finish();
++		UpdateInternal(transaction, data_table, column_index, update_vector, row_ids, update_count, state.base,
++		               row_group_start);
++		validity->UpdateInternal(transaction, data_table, column_index, update_vector, row_ids, update_count, state.base,
++		                         row_group_start);
++		return;
++	}
++	// end Anybase changes
+ 	ColumnScanState standard_state(nullptr);
+ 	ColumnScanState validity_state(nullptr);
+ 	Vector base_vector(type);
+--- a/test/appender/test_merger.cpp
++++ b/test/appender/test_merger.cpp
+@@ -941,3 +941,111 @@
+ 	ConflictQuery(con, "CHECKPOINT");
+ }
+ // end Anybase changes
++
++// start Anybase changes
++TEST_CASE("Merger reuses update state across global and shuffled local targets", "[merger][updatereuse]") {
++	DuckDB db(nullptr);
++	Connection con(db);
++	const idx_t committed = STANDARD_VECTOR_SIZE * 3 + 31;
++	const idx_t local = STANDARD_VECTOR_SIZE * 2 + 19;
++	const idx_t total = committed + local;
++	GroupingQuery(con, "CREATE TABLE reuse_mixed(id BIGINT PRIMARY KEY, n BIGINT CHECK(n >= 0), s VARCHAR)");
++	GroupingQuery(con, "INSERT INTO reuse_mixed SELECT i, 0, 'initial' FROM range(" + std::to_string(committed) + ") t(i)");
++	GroupingQuery(con, "BEGIN");
++	GroupingQuery(con, "INSERT INTO reuse_mixed SELECT i, 0, 'initial' FROM range(" + std::to_string(committed) + ", " + std::to_string(total) + ") t(i)");
++	std::vector<idx_t> order(total);
++	std::iota(order.begin(), order.end(), 0);
++	std::mt19937 rng(20261021);
++	std::shuffle(order.begin(), order.end(), rng);
++	DataChunk batch;
++	batch.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR}, total);
++	batch.SetCardinality(total);
++	for (idx_t r = 0; r < total; r++) {
++		auto id = order[r];
++		batch.SetValue(0, r, Value::BIGINT(id));
++		batch.SetValue(1, r, id % 7 == 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(id * 3));
++		batch.SetValue(2, r, Value("long updated payload for target " + std::to_string(id)));
++	}
++	{
++		Merger merger(con, "reuse_mixed");
++		merger.AppendDataChunk(batch);
++		merger.Close();
++	}
++	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_mixed") == int64_t(total));
++	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_mixed WHERE n IS DISTINCT FROM CASE WHEN id % 7 = 0 THEN NULL ELSE id * 3 END OR s <> 'long updated payload for target ' || id::VARCHAR") == 0);
++	GroupingQuery(con, "ROLLBACK");
++	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_mixed") == int64_t(committed));
++	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_mixed WHERE n <> 0 OR s <> 'initial'") == 0);
++	// A failing flush must release all reusable state before a later successful merge.
++	batch.SetValue(1, total - 1, Value::BIGINT(-1));
++	GroupingQuery(con, "BEGIN");
++	{
++		Merger merger(con, "reuse_mixed");
++		merger.AppendDataChunk(batch);
++		REQUIRE_THROWS(merger.Close());
++		merger.Clear();
++	}
++	GroupingQuery(con, "ROLLBACK");
++	{
++		Merger merger(con, "reuse_mixed");
++		merger.AppendRow(int64_t(0), int64_t(17), "valid after failure");
++		merger.Close();
++	}
++	REQUIRE(ConflictScalar(con, "SELECT n FROM reuse_mixed WHERE id=0") == 17);
++}
++
++TEST_CASE("Merger fetch reuse preserves compressed nullable columns and skipped vectors", "[merger][updatereuse]") {
++	string compression;
++	SECTION("Uncompressed") { compression = "uncompressed"; }
++	SECTION("Run length encoding") { compression = "rle"; }
++	SECTION("Bit packing") { compression = "bitpacking"; }
++	auto path = TestCreatePath("merger_fetch_reuse_" + compression + ".db");
++	DeleteDatabase(path);
++	const idx_t rows = DEFAULT_ROW_GROUP_SIZE + 37;
++	{
++		DuckDB db(path);
++		Connection con(db);
++		GroupingQuery(con, "SET force_compression='" + compression + "'");
++		GroupingQuery(con, "CREATE TABLE reuse_disk(id BIGINT PRIMARY KEY, n BIGINT, v INTEGER, s VARCHAR)");
++		GroupingQuery(con, "INSERT INTO reuse_disk SELECT i, CASE WHEN i % 5 = 0 THEN NULL ELSE i % 100 END, CASE WHEN i % 3 = 0 THEN NULL ELSE 7 END, 'initial long payload' FROM range(" + std::to_string(rows) + ") t(i)");
++		GroupingQuery(con, "CHECKPOINT");
++	}
++	{
++		DuckDB db(path);
++		Connection con(db);
++		std::vector<idx_t> ids;
++		for (idx_t i = 0; i < rows; i++) {
++			if ((i / STANDARD_VECTOR_SIZE) % 3 != 1) ids.push_back(i);
++		}
++		std::reverse(ids.begin(), ids.end());
++		DataChunk batch;
++		batch.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::INTEGER, LogicalType::VARCHAR}, ids.size());
++		batch.SetCardinality(ids.size());
++		for (idx_t r = 0; r < ids.size(); r++) {
++			auto id = ids[r];
++			batch.SetValue(0, r, Value::BIGINT(id));
++			batch.SetValue(1, r, id % 7 == 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(id * 11));
++			batch.SetValue(2, r, id % 11 == 0 ? Value(LogicalType::INTEGER) : Value::INTEGER(99));
++			batch.SetValue(3, r, Value("updated long payload for " + std::to_string(id)));
++		}
++		auto merge = [&]() {
++			Merger merger(con, "reuse_disk");
++			merger.AppendDataChunk(batch);
++			merger.Close();
++		};
++		GroupingQuery(con, "BEGIN");
++		merge();
++		GroupingQuery(con, "ROLLBACK");
++		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_disk WHERE n IS DISTINCT FROM CASE WHEN id % 5 = 0 THEN NULL ELSE id % 100 END OR v IS DISTINCT FROM CASE WHEN id % 3 = 0 THEN NULL ELSE 7 END OR s <> 'initial long payload'") == 0);
++		merge();
++		GroupingQuery(con, "CHECKPOINT");
++	}
++	{
++		DuckDB db(path);
++		Connection con(db);
++		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_disk") == int64_t(rows));
++		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_disk WHERE n IS DISTINCT FROM CASE WHEN (id // " + std::to_string(STANDARD_VECTOR_SIZE) + ") % 3 = 1 THEN CASE WHEN id % 5 = 0 THEN NULL ELSE id % 100 END ELSE CASE WHEN id % 7 = 0 THEN NULL ELSE id * 11 END END OR v IS DISTINCT FROM CASE WHEN (id // " + std::to_string(STANDARD_VECTOR_SIZE) + ") % 3 = 1 THEN CASE WHEN id % 3 = 0 THEN NULL ELSE 7 END ELSE CASE WHEN id % 11 = 0 THEN NULL ELSE 99 END END OR s <> CASE WHEN (id // " + std::to_string(STANDARD_VECTOR_SIZE) + ") % 3 = 1 THEN 'initial long payload' ELSE 'updated long payload for ' || id::VARCHAR END") == 0);
++	}
++	DeleteDatabase(path);
++}
++// end Anybase changes
+--- a/src/include/duckdb/storage/table/update_state.hpp
++++ b/src/include/duckdb/storage/table/update_state.hpp
+@@ -15,6 +15,10 @@
+ 
+ struct TableUpdateState {
+ 	unique_ptr<ConstraintState> constraint_state;
++	// start Anybase changes
++	//! Only set by Merger after global and local conflicts have been separated.
++	bool merger_global_rows = false;
++	// end Anybase changes
+ };
+ 
+ } // namespace duckdb
+--- /dev/null
++++ b/src/include/duckdb/storage/table/merger_fetch_state.hpp
+@@ -0,0 +1,70 @@
++#pragma once
++
++// start Anybase changes
++#include "duckdb/common/allocator.hpp"
++#include "duckdb/common/types/vector_cache.hpp"
++#include "duckdb/common/unordered_map.hpp"
++#include "duckdb/storage/table/scan_state.hpp"
++#include "duckdb/storage/table/column_data.hpp"
++#include "duckdb/common/merger_profile.hpp"
++
++namespace duckdb {
++class ColumnData;
++class ColumnSegment;
++class DataTable;
++
++struct MergerColumnFetchState {
++	explicit MergerColumnFetchState(const LogicalType &type)
++	    : cache(Allocator::DefaultAllocator(), type), standard(nullptr), validity(nullptr), base(cache) {
++	}
++	VectorCache cache;
++	// Keep segment objects alive until their compression states have been released.
++	shared_ptr<ColumnSegment> standard_segment;
++	shared_ptr<ColumnSegment> validity_segment;
++	ColumnScanState standard;
++	ColumnScanState validity;
++	Vector base;
++	shared_ptr<const ColumnData> column;
++};
++
++//! Reuse only within one Merger flush and this thread; never retain decoded data across calls.
++class MergerFetchScope {
++public:
++	explicit MergerFetchScope(DataTable &table_p) : table(table_p), previous(Current()) {
++		Current() = this;
++	}
++	~MergerFetchScope() {
++		Current() = previous;
++	}
++	MergerFetchScope(const MergerFetchScope &) = delete;
++	MergerFetchScope &operator=(const MergerFetchScope &) = delete;
++	static MergerFetchScope *&Current() {
++		static thread_local MergerFetchScope *current = nullptr;
++		return current;
++	}
++	MergerColumnFetchState &Get(const ColumnData &column, idx_t index, const LogicalType &type) {
++		auto &entry = states[index];
++		if (!entry || entry->cache.GetType() != type) {
++			entry = make_uniq<MergerColumnFetchState>(type);
++			if (auto profile = ActiveMergerProfile()) profile->fetch_buffer_allocations++;
++		} else if (auto profile = ActiveMergerProfile()) {
++			profile->fetch_buffer_reuses++;
++		}
++		// Reset validity and auxiliary data before releasing any previous scan pins.
++		entry->base.ResetFromCache(entry->cache);
++		if (entry->column.get() != &column) {
++			entry->standard = ColumnScanState(nullptr);
++			entry->validity = ColumnScanState(nullptr);
++			entry->standard_segment.reset();
++			entry->validity_segment.reset();
++			entry->column = column.shared_from_this();
++		}
++		return *entry;
++	}
++	DataTable &table;
++private:
++	MergerFetchScope *previous;
++	unordered_map<idx_t, unique_ptr<MergerColumnFetchState>> states;
++};
++} // namespace duckdb
++// end Anybase changes
