@@ -1,10 +1,11 @@
 #include "duckdb/storage/block_allocator.hpp"
 
 #include "duckdb/common/allocator.hpp"
+#include "duckdb/common/types/uuid.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/parallel/concurrentqueue.hpp"
-#include "duckdb/common/types/uuid.hpp"
+#include "duckdb/common/bit_utils.hpp"
 
 #if defined(_WIN32)
 #include "duckdb/common/windows.hpp"
@@ -197,6 +198,11 @@ private:
 	vector<uint32_t> touched;
 };
 
+#ifndef __MVS__
+//! Whether this thread created its state. A bool needs no thread_local destructor, so reading it allocates nothing
+static thread_local bool thread_local_state_created = false; // NOLINT
+#endif
+
 BlockAllocatorThreadLocalState &GetBlockAllocatorThreadLocalState(const BlockAllocator &block_allocator) {
 #ifdef __MVS__
 	auto allocator_state = BlockAllocatorThreadLocalState(block_allocator);
@@ -206,8 +212,19 @@ BlockAllocatorThreadLocalState &GetBlockAllocatorThreadLocalState(const BlockAll
 	return *local_state;
 #else
 	thread_local BlockAllocatorThreadLocalState local_state(block_allocator);
+	thread_local_state_created = true;
 	local_state.TryInitialize(block_allocator);
 	return local_state;
+#endif
+}
+
+//! A thread that never created its state has no blocks to give back. Creating it registers a thread_local
+//! destructor, which glibc cannot fail to allocate without ending the process
+static bool ThreadHasLocalState() {
+#ifdef __MVS__
+	return true;
+#else
+	return thread_local_state_created;
 #endif
 }
 
@@ -328,6 +345,7 @@ data_ptr_t BlockAllocator::AllocateData(const idx_t size) const {
 }
 
 void BlockAllocator::FreeData(const data_ptr_t pointer, const idx_t size) const {
+	estimated_unflushed_memory.fetch_add(size, std::memory_order_relaxed);
 	if (!IsActive() || !IsInPool(pointer)) {
 		return allocator.FreeData(pointer, size);
 	}
@@ -357,7 +375,7 @@ bool BlockAllocator::SupportsFlush() const {
 }
 
 void BlockAllocator::ThreadFlush(bool allocator_background_threads, idx_t threshold, idx_t thread_count) const {
-	if (IsActive() && IsEnabled()) {
+	if (IsActive() && IsEnabled() && ThreadHasLocalState()) {
 		GetBlockAllocatorThreadLocalState(*this).Clear();
 	}
 	if (Allocator::SupportsFlush()) {
@@ -366,12 +384,46 @@ void BlockAllocator::ThreadFlush(bool allocator_background_threads, idx_t thresh
 }
 
 void BlockAllocator::FlushAll(const optional_idx extra_memory) const {
+	estimated_unflushed_memory.store(0, std::memory_order_relaxed);
 	if (IsActive() && IsEnabled() && extra_memory.IsValid()) {
 		FreeInternal(extra_memory.GetIndex());
 	}
 	if (Allocator::SupportsFlush()) {
 		Allocator::FlushAll();
 	}
+}
+
+idx_t BlockAllocator::GetEstimatedUnflushedMemory() const {
+	return estimated_unflushed_memory.load(std::memory_order_relaxed);
+}
+
+bool BlockAllocator::TryFlushDeallocated(const idx_t threshold, const idx_t memory_limit,
+                                         const idx_t used_memory) const {
+	if (!SupportsFlush()) {
+		return false;
+	}
+	auto deallocated = estimated_unflushed_memory.load(std::memory_order_relaxed);
+	if (deallocated < threshold) {
+		return false;
+	}
+	// the thread that claims the accumulated amount checks whether a flush is needed
+	if (!estimated_unflushed_memory.compare_exchange_strong(deallocated, 0, std::memory_order_relaxed)) {
+		return false;
+	}
+	if (!IsActive()) {
+		const auto mapped_memory = allocator.GetMappedMemory();
+		if (mapped_memory.IsValid()) {
+			// Freed pages cannot occupy more than the allocator's entire mapped footprint.
+			const auto unflushed = MinValue(deallocated, mapped_memory.GetIndex());
+			if (used_memory + unflushed <= memory_limit) {
+				// Keep the upper bound in subsequent pressure checks, adding any concurrent frees.
+				estimated_unflushed_memory.fetch_add(unflushed, std::memory_order_relaxed);
+				return false;
+			}
+		}
+	}
+	FlushAll(deallocated);
+	return true;
 }
 
 void BlockAllocator::FreeInternal(const idx_t extra_memory) const {

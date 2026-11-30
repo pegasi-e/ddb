@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include "duckdb/common/identifier.hpp"
 #include "duckdb/common/common.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/execution/index/art/art.hpp"
@@ -15,6 +16,7 @@
 namespace duckdb {
 
 class Index;
+class IndexEntry;
 class ConflictInfo;
 
 enum class ConflictManagerMode : uint8_t {
@@ -67,21 +69,25 @@ public:
 	}
 
 	//! Adds an index and its respective delete_index.
-	void AddIndex(BoundIndex &index, optional_ptr<BoundIndex> delete_index) {
+	void AddIndex(const shared_ptr<IndexEntry> &index, shared_ptr<IndexEntry> delete_index) {
 		matching_indexes.push_back(index);
-		matching_delete_indexes.push_back(delete_index);
-		index_names.insert(index.name);
+		matching_delete_indexes.push_back(std::move(delete_index));
 	}
 	//! Returns true, if the index is in this conflict manager.
-	bool IndexMatches(BoundIndex &index) {
-		return index_names.find(index.name) != index_names.end();
+	bool IndexMatches(const shared_ptr<IndexEntry> &index) const {
+		for (const auto &matching_index : matching_indexes) {
+			if (matching_index == index) {
+				return true;
+			}
+		}
+		return false;
 	}
 	//! Returns a reference to the matching indexes.
-	const vector<reference<BoundIndex>> &MatchingIndexes() const {
+	const vector<shared_ptr<IndexEntry>> &MatchingIndexes() const {
 		return matching_indexes;
 	}
 	//! Returns a reference to the matching delete indexes.
-	const vector<optional_ptr<BoundIndex>> &MatchingDeleteIndexes() const {
+	const vector<shared_ptr<IndexEntry>> &MatchingDeleteIndexes() const {
 		return matching_delete_indexes;
 	}
 
@@ -133,16 +139,14 @@ private:
 	ConflictManagerMode mode;
 
 	//! Indexes matching the conflict target.
-	vector<reference<BoundIndex>> matching_indexes;
+	vector<shared_ptr<IndexEntry>> matching_indexes;
 	//! Delete indexes matching the conflict target.
-	vector<optional_ptr<BoundIndex>> matching_delete_indexes;
-	//! All matching indexes by their name (unique identifier).
-	case_insensitive_set_t index_names;
+	vector<shared_ptr<IndexEntry>> matching_delete_indexes;
 
-//start Anybase changes
+	//begin Anybase changes
 	//! Registers all conflicting rows in a data chunk.
 	// unordered_set<idx_t> conflict_rows;
-//end Anybase changes
+	//end Anybase changes
 	//! True, if we can skip recording any further conflicts.
 	bool finished = false;
 
@@ -199,20 +203,20 @@ private:
 private:
 	//! Returns true, if we register a conflict for the lookup type.
 	bool IsConflict(LookupResultType type);
-	// start Anybase changes
+	//begin Anybase changes
 	//! Keep per-hit callbacks concrete to avoid allocating a std::function wrapper.
 	template <class CALLBACK_TYPE>
 	bool AddHitInternal(const idx_t index_in_chunk, const CALLBACK_TYPE &callback);
-	// end Anybase changes
+	//end Anybase changes
 	//! Determine visible row ID for each index with two possible row IDs.
 	void Finalize(const std::function<bool(const row_t row_id)> &callback);
-//start Anybase changes
+	//begin Anybase changes
 	//! Tests existing primary conflict flags without allocating on a miss.
 	bool HasRecordedConflict(const idx_t index_in_chunk) const {
 		// An uninitialized validity array means "all valid", not "no conflicts".
 		return HasConflicts() && conflict_data[FIRST].validity.RowIsValid(index_in_chunk);
 	}
-//end Anybase changes
+	//end Anybase changes
 	//! Returns true, if the conflict manager should throw an exception, else false.
 	bool ShouldThrow(const idx_t index_in_chunk) const;
 	//! Returns true, if we ignore NULLs, else false.
@@ -228,29 +232,29 @@ private:
 		conflict_data[i].inverted_sel = make_uniq<SelectionVector>(chunk_size);
 		conflict_data[i].validity.Initialize(chunk_size, false);
 		conflict_data[i].row_ids = make_uniq<Vector>(LogicalType::ROW_TYPE, chunk_size);
-		conflict_data[i].row_ids_data = FlatVector::GetData<row_t>(*conflict_data[i].row_ids);
+		conflict_data[i].row_ids_data = FlatVector::GetDataMutable<row_t>(*conflict_data[i].row_ids);
 		return conflict_data[i];
 	}
 
 	//! Adds a row ID to the primary conflict data.
+	//begin Anybase changes
 	void AddRowId(const idx_t index_in_chunk, const row_t row_id) {
-// start Anybase changes
 		// Untargeted DO NOTHING can discover the same input position through
 		// multiple indexes. Keep its first row ID, matching the existing behavior.
 		auto &data = GetConflictData(FIRST);
 		if (!data.validity.RowIsValid(index_in_chunk)) {
 			data.Insert(index_in_chunk, row_id);
 		}
-// end Anybase changes
 	}
+	//end Anybase changes
 
 	//! Adds a row ID to the secondary conflict data.
+	//begin Anybase changes
 	void AddSecondRowId(const idx_t index_in_chunk, const row_t row_id) {
-// start Anybase changes
 		D_ASSERT(HasRecordedConflict(index_in_chunk));
-// end Anybase changes
 		GetConflictData(SECOND).Insert(index_in_chunk, row_id);
 	}
+	//end Anybase changes
 };
 
 } // namespace duckdb

@@ -1,8 +1,10 @@
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/query_location.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/to_string.hpp"
 #include "duckdb/common/types.hpp"
 #include "duckdb/common/exception/list.hpp"
+#include "duckdb/common/enum_util.hpp"
 #include "duckdb/parser/tableref.hpp"
 #include "duckdb/parser/parsed_expression.hpp"
 #include "duckdb/planner/expression.hpp"
@@ -64,6 +66,7 @@ bool Exception::InvalidatesTransaction(ExceptionType exception_type) {
 	case ExceptionType::PARAMETER_NOT_ALLOWED:
 	case ExceptionType::PARSER:
 	case ExceptionType::PERMISSION:
+	case ExceptionType::RESOURCE_IN_USE:
 		return false;
 	default:
 		return true;
@@ -153,7 +156,9 @@ static constexpr ExceptionEntry EXCEPTION_MAP[] = {{ExceptionType::INVALID, "Inv
                                                    {ExceptionType::HTTP, "HTTP"},
                                                    {ExceptionType::AUTOLOAD, "Extension Autoloading"},
                                                    {ExceptionType::SEQUENCE, "Sequence"},
-                                                   {ExceptionType::INVALID_CONFIGURATION, "Invalid Configuration"}};
+                                                   {ExceptionType::INVALID_CONFIGURATION, "Invalid Configuration"},
+                                                   {ExceptionType::DATA_CORRUPTION, "Data Corruption"},
+                                                   {ExceptionType::RESOURCE_IN_USE, "Resource In Use"}};
 
 string Exception::ExceptionTypeToString(ExceptionType type) {
 	for (auto &e : EXCEPTION_MAP) {
@@ -189,7 +194,7 @@ unordered_map<string, string> Exception::InitializeExtraInfo(const TableRef &ref
 	return InitializeExtraInfo(ref.query_location);
 }
 
-unordered_map<string, string> Exception::InitializeExtraInfo(optional_idx error_location) {
+unordered_map<string, string> Exception::InitializeExtraInfo(QueryLocation error_location) {
 	unordered_map<string, string> result;
 	SetQueryLocation(error_location, result);
 	return result;
@@ -200,22 +205,26 @@ bool Exception::IsExecutionError(ExceptionType type) {
 	case ExceptionType::INVALID_INPUT:
 	case ExceptionType::OUT_OF_RANGE:
 	case ExceptionType::CONVERSION:
+	case ExceptionType::PARAMETER_NOT_ALLOWED:
 		return true;
 	default:
 		return false;
 	}
 }
 
-unordered_map<string, string> Exception::InitializeExtraInfo(const string &subtype, optional_idx error_location) {
+unordered_map<string, string> Exception::InitializeExtraInfo(const string &subtype, QueryLocation error_location) {
 	unordered_map<string, string> result;
 	result["error_subtype"] = subtype;
 	SetQueryLocation(error_location, result);
 	return result;
 }
 
-void Exception::SetQueryLocation(optional_idx error_location, unordered_map<string, string> &extra_info) {
+void Exception::SetQueryLocation(QueryLocation error_location, unordered_map<string, string> &extra_info) {
 	if (error_location.IsValid()) {
-		extra_info["position"] = to_string(error_location.GetIndex());
+		// "position" is the start offset (kept for backwards compatibility with existing consumers)
+		extra_info["position"] = to_string(error_location.offset);
+		// "location" is the structured [start, length] source range
+		extra_info["location"] = "[" + to_string(error_location.offset) + "," + to_string(error_location.length) + "]";
 	}
 }
 
@@ -236,10 +245,10 @@ TypeMismatchException::TypeMismatchException(const PhysicalType type_1, const Ph
 }
 
 TypeMismatchException::TypeMismatchException(const LogicalType &type_1, const LogicalType &type_2, const string &msg)
-    : TypeMismatchException(optional_idx(), type_1, type_2, msg) {
+    : TypeMismatchException(QueryLocation(), type_1, type_2, msg) {
 }
 
-TypeMismatchException::TypeMismatchException(optional_idx error_location, const LogicalType &type_1,
+TypeMismatchException::TypeMismatchException(QueryLocation error_location, const LogicalType &type_1,
                                              const LogicalType &type_2, const string &msg)
     : Exception(Exception::InitializeExtraInfo(error_location), ExceptionType::MISMATCH_TYPE,
                 "Type " + type_1.ToString() + " does not match with " + type_2.ToString() + ". " + msg) {
@@ -266,7 +275,8 @@ OutOfRangeException::OutOfRangeException(const int64_t value, const PhysicalType
 }
 
 OutOfRangeException::OutOfRangeException(const double value, const PhysicalType orig_type, const PhysicalType new_type)
-    : Exception(ExceptionType::OUT_OF_RANGE, "Type " + TypeIdToString(orig_type) + " with value " + to_string(value) +
+    : Exception(ExceptionType::OUT_OF_RANGE, "Type " + TypeIdToString(orig_type) + " with value " +
+                                                 StringUtil::ToString(value) +
                                                  " can't be cast because the value is out of range "
                                                  "for the destination type " +
                                                  TypeIdToString(new_type)) {
@@ -310,6 +320,12 @@ IOException::IOException(const unordered_map<string, string> &extra_info, const 
     : Exception(extra_info, ExceptionType::IO, msg) {
 }
 
+DataCorruptionException::DataCorruptionException(const string &msg) : Exception(ExceptionType::DATA_CORRUPTION, msg) {
+}
+
+ResourceInUseException::ResourceInUseException(const string &msg) : Exception(ExceptionType::RESOURCE_IN_USE, msg) {
+}
+
 NotImplementedException::NotImplementedException(const unordered_map<string, string> &extra_info, const string &msg)
     : Exception(extra_info, ExceptionType::NOT_IMPLEMENTED, msg) {
 }
@@ -319,9 +335,10 @@ MissingExtensionException::MissingExtensionException(const string &msg)
 }
 
 AutoloadException::AutoloadException(const string &extension_name, const string &message)
-    : Exception(ExceptionType::AUTOLOAD,
-                "An error occurred while trying to automatically install the required extension '" + extension_name +
-                    "':\n" + message) {
+    : Exception(
+          ExceptionType::AUTOLOAD,
+          StringUtil::Format("An error occurred while trying to automatically install the required extension '%s:\n%s",
+                             extension_name, message)) {
 }
 
 SerializationException::SerializationException(const string &msg) : Exception(ExceptionType::SERIALIZATION, msg) {
@@ -333,8 +350,39 @@ SequenceException::SequenceException(const string &msg) : Exception(ExceptionTyp
 InterruptException::InterruptException() : Exception(ExceptionType::INTERRUPT, INTERRUPT_MESSAGE) {
 }
 
+InterruptException::InterruptException(const string &message) : Exception(ExceptionType::INTERRUPT, message) {
+}
+
 FatalException::FatalException(ExceptionType type, const string &msg) : Exception(type, msg) {
 	// FIXME: Make any log context available to add error logging.
+}
+
+void InternalException::Throw(const char *message) {
+	throw InternalException(message);
+}
+
+void NotImplementedException::Throw(const char *message) {
+	throw NotImplementedException(message);
+}
+
+void NotImplementedException::Throw(const char *message, PhysicalType type) {
+	throw NotImplementedException(message, EnumUtil::ToString(type));
+}
+
+void InvalidInputException::Throw(const char *message) {
+	throw InvalidInputException(message);
+}
+
+void OutOfRangeException::Throw(const char *message) {
+	throw OutOfRangeException(message);
+}
+
+void OutOfRangeException::ThrowConversion(double value, PhysicalType orig_type, PhysicalType new_type) {
+	throw OutOfRangeException(value, orig_type, new_type);
+}
+
+void DataCorruptionException::Throw(const char *message) {
+	throw DataCorruptionException(message);
 }
 
 InternalException::InternalException(const string &msg) : Exception(ExceptionType::INTERNAL, msg) {
@@ -370,7 +418,7 @@ OutOfMemoryException::OutOfMemoryException(const string &msg)
 }
 
 string OutOfMemoryException::ExtendOutOfMemoryError(const string &msg) {
-	string link = "https://duckdb.org/docs/stable/guides/performance/how_to_tune_workloads";
+	string link = "https://duckdb.org/docs/current/guides/performance/how_to_tune_workloads";
 	if (StringUtil::Contains(msg, link)) {
 		// already extended
 		return msg;

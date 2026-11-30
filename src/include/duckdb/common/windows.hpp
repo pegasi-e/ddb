@@ -14,9 +14,9 @@
 
 #undef CreateDirectory
 #undef MoveFile
-// start Anybase changes
+//begin Anybase changes
 #undef CopyFile
-// end Anybase changes
+//end Anybase changes
 #undef RemoveDirectory
 
 #endif

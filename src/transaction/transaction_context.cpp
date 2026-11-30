@@ -1,4 +1,5 @@
 #include "duckdb/transaction/transaction_context.hpp"
+#include "duckdb/logging/log_manager.hpp"
 
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
@@ -7,11 +8,14 @@
 #include "duckdb/main/database.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/main/database_manager.hpp"
 
 namespace duckdb {
 
 TransactionContext::TransactionContext(ClientContext &context)
-    : context(context), auto_commit(true), current_transaction(nullptr) {
+    : context(context), auto_commit(true), invalidation_policy(TransactionInvalidationPolicy::STANDARD_POLICY),
+      auto_rollback(false), current_transaction(nullptr) {
 }
 
 TransactionContext::~TransactionContext() {
@@ -43,27 +47,35 @@ void TransactionContext::BeginTransaction() {
 	}
 }
 
+void TransactionContext::SetInvalidationPolicy(TransactionInvalidationPolicy new_invalidation_policy) {
+	if (new_invalidation_policy == TransactionInvalidationPolicy::STANDARD_POLICY) {
+		// if no policy is specified explicitly use the default one from the settings
+		new_invalidation_policy = Settings::Get<DefaultTransactionInvalidationPolicySetting>(context);
+	}
+	invalidation_policy = new_invalidation_policy;
+}
+
 void TransactionContext::SetAutocheckpointError(ErrorData error) {
 	autocheckpoint_error = std::move(error);
 }
 
 void TransactionContext::Commit() {
-	// Start Anybase changes
+	//begin Anybase changes
 	Commit(nullptr);
 }
 
 void TransactionContext::Commit(CommitHLC *out_commit_hlc) {
-	// End Anybase changes
+	//end Anybase changes
 	if (!current_transaction) {
 		throw TransactionException("failed to commit: no transaction active");
 	}
 	autocheckpoint_error = ErrorData();
 	auto transaction = std::move(current_transaction);
 	ClearTransaction();
-	// Start Anybase changes
+	//begin Anybase changes
 	auto error = transaction->Commit(out_commit_hlc);
-	// End Anybase changes
-	// Notify any registered state of transaction commit
+	//  Notify any registered state of transaction commit
+	//end Anybase changes
 	if (error.HasError()) {
 		for (auto const &s : context.registered_state->States()) {
 			s->TransactionRollback(*transaction, context, error);
@@ -102,7 +114,6 @@ void TransactionContext::Rollback(optional_ptr<ErrorData> error) {
 	}
 	auto transaction = std::move(current_transaction);
 	ClearTransaction();
-	context.client_data->profiler->Reset();
 
 	ErrorData rollback_error;
 	try {
@@ -110,9 +121,15 @@ void TransactionContext::Rollback(optional_ptr<ErrorData> error) {
 	} catch (std::exception &ex) {
 		rollback_error = ErrorData(ex);
 	}
-	// Notify any registered state of transaction rollback
+	// Notify any registered state of transaction rollback - all of them, also when one of them fails
 	for (auto const &s : context.registered_state->States()) {
-		s->TransactionRollback(*transaction, context, error);
+		try {
+			s->TransactionRollback(*transaction, context, error);
+		} catch (std::exception &ex) {
+			if (!rollback_error.HasError()) {
+				rollback_error = ErrorData(ex);
+			}
+		}
 	}
 	if (rollback_error.HasError()) {
 		rollback_error.Throw();
@@ -145,20 +162,21 @@ void TransactionContext::SetActiveQuery(transaction_t query_number) {
 	current_transaction->SetActiveQuery(query_number);
 }
 
-// start Anybase changes
+//begin Anybase changes
 void TransactionContext::BeginTransaction(const duckdb::timestamp_t timestamp, const transaction_t sequenceNumber) {
 	if (current_transaction) {
 		throw TransactionException("cannot start a transaction within a transaction");
 	}
 	auto start_timestamp = Timestamp::GetCurrentTimestamp();
 	auto global_transaction_id = context.db->GetDatabaseManager().GetNewTransactionNumber();
-	current_transaction = make_uniq<MetaTransaction>(context, start_timestamp, global_transaction_id, timestamp, sequenceNumber);
+	current_transaction =
+	    make_uniq<MetaTransaction>(context, start_timestamp, global_transaction_id, timestamp, sequenceNumber);
 
 	// Notify any registered state of transaction begin
 	for (auto &state : context.registered_state->States()) {
 		state->TransactionBegin(*current_transaction, context);
 	}
 }
-// end Anybase changes
 
+//end Anybase changes
 } // namespace duckdb

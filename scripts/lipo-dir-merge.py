@@ -1,3 +1,4 @@
+# //begin Anybase changes
 # Copyright (C) Falko Axmann. All rights reserved.
 # Licensed under the GPL v3 license.
 #
@@ -59,3 +60,4 @@ def copy_file_or_merge_libs(src, dst, *, follow_symlinks=True):
 # Use copytree to do most of the work, with our own `copy_function` doing a little bit
 # of magic in case of static libraries.
 shutil.copytree(primary_path, destination_path, copy_function=copy_file_or_merge_libs)
+# //end Anybase changes

@@ -9,13 +9,13 @@
 #pragma once
 
 #include "duckdb/common/constants.hpp"
-#include "duckdb/common/map.hpp"
 #include "duckdb/common/types/validity_mask.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/execution/index/fixed_size_buffer.hpp"
 #include "duckdb/execution/index/index_pointer.hpp"
 #include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/index_storage_info.hpp"
 #include "duckdb/storage/partial_block_manager.hpp"
 
 namespace duckdb {
@@ -25,7 +25,7 @@ namespace duckdb {
 //! It is also possible to directly request a C++ pointer to the underlying segment of an index pointer.
 class FixedSizeAllocator {
 public:
-	// start Anybase changes
+	//begin Anybase changes
 	//! A bounded lookup-only cache. Requires exclusive ART access and no allocator mutation.
 	//! Its independent pins outlive every returned address and are released before the ART lock.
 	class LookupCache {
@@ -59,17 +59,18 @@ public:
 				D_ASSERT(it != owner->buffers.end());
 				auto &buffer = *it->second;
 				entry.pin = buffer.PinForLookup(dirty);
-				entry.base = entry.pin.Ptr();
+				entry.base = entry.pin.GetDataMutable();
 				entry.buffer = &buffer;
 				entry.dirty = dirty;
 				entry.id = buffer_id;
 			} else if (dirty && !entry.dirty) {
 				entry.pin = entry.buffer->PinForLookup(true);
-				entry.base = entry.pin.Ptr();
+				entry.base = entry.pin.GetDataMutable();
 				entry.dirty = true;
 			}
 			return entry.base;
 		}
+
 	private:
 		struct Entry {
 			idx_t id = NumericLimits<idx_t>::Maximum();
@@ -81,8 +82,8 @@ public:
 		FixedSizeAllocator *owner = nullptr;
 		unsafe_vector<Entry> entries;
 	};
-	// end Anybase changes
 
+	//end Anybase changes
 	//! We can vacuum 10% or more of the total in-memory footprint
 	static constexpr uint8_t VACUUM_THRESHOLD = 10;
 
@@ -104,13 +105,8 @@ public:
 
 	//! Get a segment handle.
 	inline SegmentHandle GetHandle(const IndexPointer ptr) {
-		D_ASSERT(ptr.GetOffset() < available_segments_per_buffer);
-
-		auto buffer_it = buffers.find(ptr.GetBufferId());
-		D_ASSERT(buffer_it != buffers.end());
-
+		auto &buffer = GetBuffer(ptr);
 		auto offset = ptr.GetOffset() * segment_size + bitmask_offset;
-		auto &buffer = *buffer_it->second;
 		return SegmentHandle(buffer, offset);
 	}
 
@@ -124,18 +120,14 @@ public:
 	//! Returns the data_ptr_t to a segment, and sets the dirty flag of the buffer containing that segment.
 	//! DEPRECATED. Use segment handles.
 	inline data_ptr_t Get(const IndexPointer ptr, const bool dirty = true) {
-		D_ASSERT(ptr.GetOffset() < available_segments_per_buffer);
-		// start Anybase changes
+		//begin Anybase changes
 		if (lookup_cache) {
 			return lookup_cache->Resolve(ptr.GetBufferId(), dirty) + ptr.GetOffset() * segment_size + bitmask_offset;
 		}
-		// end Anybase changes
-
-		auto buffer_it = buffers.find(ptr.GetBufferId());
-		D_ASSERT(buffer_it != buffers.end());
-
+		//end Anybase changes
+		auto &buffer = GetBuffer(ptr);
 		auto offset = ptr.GetOffset() * segment_size + bitmask_offset;
-		auto buffer_ptr = buffer_it->second->GetDeprecated(dirty);
+		auto buffer_ptr = buffer.GetDeprecated(dirty);
 		return buffer_ptr + offset;
 	}
 
@@ -161,21 +153,21 @@ public:
 	//! Returns the data_ptr_t to a segment, or nullptr, if the buffer is not in memory.
 	//! DEPRECATED. Use segment handles.
 	inline data_ptr_t GetIfLoaded(const IndexPointer ptr) {
-		D_ASSERT(ptr.GetOffset() < available_segments_per_buffer);
-		D_ASSERT(buffers.find(ptr.GetBufferId()) != buffers.end());
-
-		auto &buffer = buffers.find(ptr.GetBufferId())->second;
-		if (!buffer->InMemory()) {
+		auto &buffer = GetBuffer(ptr);
+		if (!buffer.InMemory()) {
 			return nullptr;
 		}
 
-		auto buffer_ptr = buffer->GetDeprecated();
+		auto buffer_ptr = buffer.GetDeprecated();
 		auto raw_ptr = buffer_ptr + ptr.GetOffset() * segment_size + bitmask_offset;
 		return raw_ptr;
 	}
 
 	//! Resets the allocator, e.g., during 'DELETE FROM table'
 	void Reset();
+	//! Resets the allocator without freeing the on-disk blocks of its buffers.
+	//! The blocks stay owned by the storage information the allocator was initialized from.
+	void DisownBuffers();
 
 	//! Returns the in-memory size in bytes
 	idx_t GetInMemorySize() const;
@@ -228,6 +220,17 @@ public:
 	void VerifyBuffers();
 
 private:
+	//! Returns the buffer containing the segment of the IndexPointer. Pointers are read from storage, so we verify
+	//! that they point to a segment of an existing buffer
+	inline FixedSizeBuffer &GetBuffer(const IndexPointer ptr) const {
+		auto buffer_it = buffers.find(ptr.GetBufferId());
+		if (ptr.GetOffset() >= available_segments_per_buffer || buffer_it == buffers.end()) {
+			ThrowInvalidPointer(ptr);
+		}
+		return *buffer_it->second;
+	}
+	[[noreturn]] void ThrowInvalidPointer(const IndexPointer ptr) const;
+
 	//! Memory tag of memory that is allocated through the allocator
 	MemoryTag memory_tag;
 	//! Allocation size of one segment in a buffer
@@ -248,9 +251,9 @@ private:
 
 	//! Buffers containing the segments.
 	unordered_map<idx_t, unique_ptr<FixedSizeBuffer>> buffers;
-// start Anybase changes
+	//begin Anybase changes
 	LookupCache *lookup_cache = nullptr;
-// end Anybase changes
+	//end Anybase changes
 	//! Buffers with free space.
 	unordered_set<idx_t> buffers_with_free_space;
 	//! Caches the next buffer to be filled up.

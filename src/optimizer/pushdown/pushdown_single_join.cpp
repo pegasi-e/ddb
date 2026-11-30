@@ -6,10 +6,11 @@ namespace duckdb {
 using Filter = FilterPushdown::Filter;
 
 unique_ptr<LogicalOperator> FilterPushdown::PushdownSingleJoin(unique_ptr<LogicalOperator> op,
-                                                               unordered_set<idx_t> &left_bindings,
-                                                               unordered_set<idx_t> &right_bindings) {
+                                                               unordered_set<TableIndex> &left_bindings,
+                                                               unordered_set<TableIndex> &right_bindings) {
 	D_ASSERT(op->Cast<LogicalJoin>().join_type == JoinType::SINGLE);
-	FilterPushdown left_pushdown(optimizer, convert_mark_joins), right_pushdown(optimizer, convert_mark_joins);
+	FilterPushdown left_pushdown(optimizer, convert_mark_joins, projection_mode);
+	FilterPushdown right_pushdown(optimizer, convert_mark_joins, projection_mode);
 	// now check the set of filters
 	for (idx_t i = 0; i < filters.size(); i++) {
 		auto side = JoinSide::GetJoinSide(filters[i]->bindings, left_bindings, right_bindings);
@@ -21,8 +22,8 @@ unique_ptr<LogicalOperator> FilterPushdown::PushdownSingleJoin(unique_ptr<Logica
 			i--;
 		}
 	}
-	op->children[0] = left_pushdown.Rewrite(std::move(op->children[0]));
-	op->children[1] = right_pushdown.Rewrite(std::move(op->children[1]));
+	left_pushdown.RewriteChild(*op, 0);
+	right_pushdown.RewriteChild(*op, 1);
 	return PushFinalFilters(std::move(op));
 }
 

@@ -1,3 +1,4 @@
+//begin Anybase changes
 #include "catch.hpp"
 #include "duckdb/main/appender.hpp"
 #include "test_helpers.hpp"
@@ -5,7 +6,6 @@
 #include "duckdb/common/types/time.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 
-// start Anybase changes
 #include "duckdb.hpp"
 #include "duckdb/storage/storage_info.hpp"
 #include <numeric>
@@ -13,14 +13,16 @@
 #include "duckdb/common/types/constraint_conflict_info.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/execution/index/art/art_operator.hpp"
+#include "duckdb/execution/index/index_lock.hpp"
 #include "duckdb/execution/index/art/node48.hpp"
 #include "duckdb/execution/index/art/node256.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/append_state.hpp"
 #include "duckdb/storage/table/data_table_info.hpp"
-// end Anybase changes
 
 #include <vector>
 #include <random>
@@ -209,7 +211,8 @@ using namespace std;
 // 	DuckDB db(nullptr);
 // 	Connection con(db);
 //
-// 	REQUIRE_NO_FAIL(con.Query("CREATE TABLE integers(i BIGINT, b VARCHAR default 'abc', j int, k int default 9, PRIMARY KEY (i))"));
+// 	REQUIRE_NO_FAIL(con.Query("CREATE TABLE integers(i BIGINT, b VARCHAR default 'abc', j int, k int default 9, PRIMARY
+// KEY (i))"));
 //
 // 	// append a bunch of values
 // 	duckdb::vector<idx_t> values;
@@ -256,7 +259,8 @@ using namespace std;
 // 	DuckDB db(nullptr);
 // 	Connection con(db);
 //
-// 	REQUIRE_NO_FAIL(con.Query("CREATE TABLE integers(i BIGINT, b VARCHAR default 'abc', j int, k int default 9, PRIMARY KEY (i))"));
+// 	REQUIRE_NO_FAIL(con.Query("CREATE TABLE integers(i BIGINT, b VARCHAR default 'abc', j int, k int default 9, PRIMARY
+// KEY (i))"));
 //
 // 	// append a bunch of values
 // 	duckdb::vector<idx_t> values;
@@ -284,7 +288,6 @@ using namespace std;
 // 	REQUIRE(CHECK_COLUMN(result, 2, {0, 9}));
 // }
 
-// start Anybase changes
 static void GroupingQuery(Connection &con, const string &sql) {
 	auto result = con.Query(sql);
 	REQUIRE_FALSE(result->HasError());
@@ -296,8 +299,8 @@ TEST_CASE("Unordered Merger grouping preserves full buckets and partial row grou
 	const idx_t existing = DEFAULT_ROW_GROUP_SIZE + 37;
 	const idx_t count = existing + 3;
 	GroupingQuery(con, "CREATE TABLE grouping_target(id BIGINT PRIMARY KEY, n BIGINT, s VARCHAR)");
-	GroupingQuery(con, "INSERT INTO grouping_target SELECT i, -1, 'initial' FROM range(" +
-	                       std::to_string(existing) + ") t(i)");
+	GroupingQuery(con, "INSERT INTO grouping_target SELECT i, -1, 'initial' FROM range(" + std::to_string(existing) +
+	                       ") t(i)");
 
 	std::vector<idx_t> order(count);
 	std::iota(order.begin(), order.end(), 0);
@@ -313,14 +316,15 @@ TEST_CASE("Unordered Merger grouping preserves full buckets and partial row grou
 		});
 	}
 	DataChunk batch;
-	batch.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR}, count);
+	batch.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR},
+	                 count);
 	batch.SetCardinality(count);
 	for (idx_t r = 0; r < count; ++r) {
 		auto id = order[r];
 		batch.SetValue(0, r, Value::BIGINT(id));
 		batch.SetValue(1, r, id % 7 == 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(id * 3));
-		batch.SetValue(2, r, id % 11 == 0 ? Value(LogicalType::VARCHAR)
-		                                    : Value("updated payload for row " + std::to_string(id)));
+		batch.SetValue(
+		    2, r, id % 11 == 0 ? Value(LogicalType::VARCHAR) : Value("updated payload for row " + std::to_string(id)));
 	}
 	GroupingQuery(con, "BEGIN");
 	{
@@ -335,8 +339,8 @@ TEST_CASE("Unordered Merger grouping preserves full buckets and partial row grou
 		                        "s IS DISTINCT FROM CASE WHEN id % 11 = 0 THEN NULL "
 		                        "ELSE 'updated payload for row ' || id::VARCHAR END) FROM grouping_target");
 		REQUIRE_FALSE(result->HasError());
-		REQUIRE(result->GetValue(0, 0).GetValue<int64_t>() == int64_t(count));
-		REQUIRE(result->GetValue(1, 0).GetValue<int64_t>() == 0);
+		REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == int64_t(count));
+		REQUIRE(result->Collection().GetValue(1, 0).GetValue<int64_t>() == 0);
 	};
 	verify();
 
@@ -387,13 +391,30 @@ TEST_CASE("Merger duplicate-target checks preserve ordered and sparse inputs", "
 	GroupingQuery(con, "INSERT INTO duplicate_target SELECT i, 0 FROM range(8197) t(i) ORDER BY i");
 	std::vector<int64_t> keys;
 	bool duplicate = false;
-	SECTION("Ordered unique targets") { keys = {0, 1, 63, 64, 65, 8196}; }
-	SECTION("Unordered targets across bit boundaries") { keys = {64, 1, 63, 0, 65, 2, 127, 126}; }
-	SECTION("Adjacent duplicate targets") { keys = {0, 63, 63, 8196}; duplicate = true; }
-	SECTION("Nonadjacent duplicate targets in a compact range") { keys = {64, 0, 63, 64}; duplicate = true; }
-	SECTION("Sparse unique targets") { keys = {8196, 0, 4096}; }
-	SECTION("Sparse duplicate targets") { keys = {8196, 0, 8196}; duplicate = true; }
-	SECTION("Single target") { keys = {64}; }
+	SECTION("Ordered unique targets") {
+		keys = {0, 1, 63, 64, 65, 8196};
+	}
+	SECTION("Unordered targets across bit boundaries") {
+		keys = {64, 1, 63, 0, 65, 2, 127, 126};
+	}
+	SECTION("Adjacent duplicate targets") {
+		keys = {0, 63, 63, 8196};
+		duplicate = true;
+	}
+	SECTION("Nonadjacent duplicate targets in a compact range") {
+		keys = {64, 0, 63, 64};
+		duplicate = true;
+	}
+	SECTION("Sparse unique targets") {
+		keys = {8196, 0, 4096};
+	}
+	SECTION("Sparse duplicate targets") {
+		keys = {8196, 0, 8196};
+		duplicate = true;
+	}
+	SECTION("Single target") {
+		keys = {64};
+	}
 
 	DataChunk batch;
 	batch.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::BIGINT}, keys.size());
@@ -421,15 +442,15 @@ TEST_CASE("Merger duplicate-target checks preserve ordered and sparse inputs", "
 			REQUIRE(error.empty());
 			auto result = con.Query("SELECT sum(n), count(*) FILTER (WHERE n <> 0) FROM duplicate_target");
 			REQUIRE_FALSE(result->HasError());
-			REQUIRE(result->GetValue(0, 0).GetValue<int64_t>() == expected_sum);
-			REQUIRE(result->GetValue(1, 0).GetValue<int64_t>() == int64_t(keys.size()));
+			REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == expected_sum);
+			REQUIRE(result->Collection().GetValue(1, 0).GetValue<int64_t>() == int64_t(keys.size()));
 		}
 	}
 	GroupingQuery(con, "ROLLBACK");
 	auto result = con.Query("SELECT count(*), sum(n) FROM duplicate_target");
 	REQUIRE_FALSE(result->HasError());
-	REQUIRE(result->GetValue(0, 0).GetValue<int64_t>() == 8197);
-	REQUIRE(result->GetValue(1, 0).GetValue<int64_t>() == 0);
+	REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == 8197);
+	REQUIRE(result->Collection().GetValue(1, 0).GetValue<int64_t>() == 0);
 }
 
 TEST_CASE("Merger duplicate-target checks handle transaction-local row IDs", "[merger][duplicates]") {
@@ -441,12 +462,18 @@ TEST_CASE("Merger duplicate-target checks handle transaction-local row IDs", "[m
 	GroupingQuery(con, "INSERT INTO local_duplicate_target SELECT i, 0 FROM range(8197) t(i) ORDER BY i");
 	std::vector<int64_t> keys;
 	bool duplicate = true;
-	SECTION("Ordered local targets") { keys = {0, 8196}; duplicate = false; }
+	SECTION("Ordered local targets") {
+		keys = {0, 8196};
+		duplicate = false;
+	}
 	SECTION("Compact unordered local duplicates") {
-		for (int64_t i = 15; i >= 0; --i) keys.push_back(i);
+		for (int64_t i = 15; i >= 0; --i)
+			keys.push_back(i);
 		keys.push_back(15);
 	}
-	SECTION("Sparse local duplicates") { keys = {8196, 0, 8196}; }
+	SECTION("Sparse local duplicates") {
+		keys = {8196, 0, 8196};
+	}
 	DataChunk batch;
 	batch.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::BIGINT}, keys.size());
 	batch.SetCardinality(keys.size());
@@ -470,14 +497,14 @@ TEST_CASE("Merger duplicate-target checks handle transaction-local row IDs", "[m
 			REQUIRE(error.empty());
 			auto result = con.Query("SELECT sum(n) FROM local_duplicate_target");
 			REQUIRE_FALSE(result->HasError());
-			REQUIRE(result->GetValue(0, 0).GetValue<int64_t>() == 34);
+			REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == 34);
 		}
 	}
 	GroupingQuery(con, "ROLLBACK");
 	auto result = con.Query("SELECT count(*), sum(n) FROM local_duplicate_target");
 	REQUIRE_FALSE(result->HasError());
-	REQUIRE(result->GetValue(0, 0).GetValue<int64_t>() == 1);
-	REQUIRE(result->GetValue(1, 0).GetValue<int64_t>() == 0);
+	REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == 1);
+	REQUIRE(result->Collection().GetValue(1, 0).GetValue<int64_t>() == 0);
 }
 
 TEST_CASE("Conflict recording deduplicates input positions across indexes", "[merger][conflicts]") {
@@ -541,7 +568,7 @@ TEST_CASE("Hit dispatch preserves secondary hits and foreign key null checks", "
 		REQUIRE_FALSE(manager.AddHit(2, 10));
 		REQUIRE_FALSE(manager.AddSecondHit(2, 20));
 		REQUIRE(manager.ConflictCount() == 1);
-		REQUIRE(FlatVector::GetData<row_t>(manager.GetRowIds())[0] == 10);
+
 		manager.FinishLookup();
 		REQUIRE_FALSE(manager.AddHit(1, 30));
 		REQUIRE_FALSE(manager.AddSecondHit(1, 40));
@@ -550,6 +577,15 @@ TEST_CASE("Hit dispatch preserves secondary hits and foreign key null checks", "
 		manager.SetMode(ConflictManagerMode::THROW);
 		REQUIRE_FALSE(manager.AddSecondHit(2, 99));
 		REQUIRE(manager.AddSecondHit(1, 99));
+		DuckDB db(nullptr);
+		Connection con(db);
+		REQUIRE_NO_FAIL(con.Query("CREATE TABLE dispatch_rows AS SELECT i FROM range(11) t(i)"));
+		con.context->RunFunctionInTransaction([&]() {
+			auto &table = Catalog::GetEntry<DuckTableEntry>(*con.context, QualifiedName("", "main", "dispatch_rows"));
+			auto &transaction = DuckTransaction::Get(*con.context, table.ParentCatalog());
+			manager.FinalizeGlobal(transaction, table.GetStorage());
+			REQUIRE(FlatVector::GetData<row_t>(manager.GetRowIds())[0] == 10);
+		});
 	}
 	SECTION("Foreign key NULL hits keep their existence-check semantics") {
 		ConflictManager manager(VerifyExistenceType::APPEND_FK, 4, &info);
@@ -577,7 +613,7 @@ static int64_t ConflictScalar(Connection &con, const string &sql) {
 	auto result = con.Query(sql);
 	INFO(sql);
 	REQUIRE_FALSE(result->HasError());
-	return result->GetValue(0, 0).GetValue<int64_t>();
+	return result->Collection().GetValue(0, 0).GetValue<int64_t>();
 }
 
 TEST_CASE("SQL conflict checks retain secondary unique and null semantics", "[merger][conflicts]") {
@@ -585,13 +621,15 @@ TEST_CASE("SQL conflict checks retain secondary unique and null semantics", "[me
 	Connection con(db);
 	ConflictQuery(con, "CREATE TABLE conflict_target(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, n INTEGER)");
 	ConflictQuery(con, "INSERT INTO conflict_target VALUES (1, 10, 100), (2, 20, 200)");
-	ConflictQuery(con, "INSERT INTO conflict_target VALUES (1, 10, 999), (3, 20, 999), (4, 40, 400) ON CONFLICT DO NOTHING");
+	ConflictQuery(con,
+	              "INSERT INTO conflict_target VALUES (1, 10, 999), (3, 20, 999), (4, 40, 400) ON CONFLICT DO NOTHING");
 	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM conflict_target") == 3);
 	REQUIRE(ConflictScalar(con, "SELECT sum(n) FROM conflict_target") == 700);
 	ConflictQuery(con, "INSERT INTO conflict_target VALUES (1, 10, 101) ON CONFLICT(id) DO UPDATE SET n=excluded.n");
 	REQUIRE(ConflictScalar(con, "SELECT n FROM conflict_target WHERE id=1") == 101);
 	{
-		auto result = con.Query("INSERT INTO conflict_target VALUES (5, 20, 500) ON CONFLICT(id) DO UPDATE SET n=excluded.n");
+		auto result =
+		    con.Query("INSERT INTO conflict_target VALUES (5, 20, 500) ON CONFLICT(id) DO UPDATE SET n=excluded.n");
 		REQUIRE(result->HasError());
 	}
 	{
@@ -631,7 +669,8 @@ TEST_CASE("Conflict checks choose visible row IDs after delete and reinsertion",
 	ConflictQuery(reader, "COMMIT");
 }
 
-TEST_CASE("ART prefix comparisons preserve string hits and misses at word boundaries", "[merger][conflicts][artprefix]") {
+TEST_CASE("ART prefix comparisons preserve string hits and misses at word boundaries",
+          "[merger][conflicts][artprefix]") {
 	DuckDB db(nullptr);
 	Connection con(db);
 	std::vector<idx_t> lengths;
@@ -645,8 +684,7 @@ TEST_CASE("ART prefix comparisons preserve string hits and misses at word bounda
 		INFO("shared prefix length: " << n);
 		ConflictQuery(con, "CREATE TABLE prefix_target(k VARCHAR PRIMARY KEY, v INTEGER)");
 		string base(n, 'a');
-		set<string> keys {base, base + "suffix", base + "other", base.substr(0, n / 2),
-		                  base + string("\0tail", 5)};
+		set<string> keys {base, base + "suffix", base + "other", base.substr(0, n / 2), base + string("\0tail", 5)};
 		set<idx_t> positions;
 		for (idx_t i = 0; i < MinValue<idx_t>(n, 34); i++) {
 			positions.insert(i);
@@ -675,8 +713,8 @@ TEST_CASE("ART prefix comparisons preserve string hits and misses at word bounda
 		for (auto &key : keys) {
 			auto duplicate = con.Query("INSERT INTO prefix_target VALUES (?, -1)", key);
 			REQUIRE(duplicate->HasError());
-			auto updated = con.Query("INSERT INTO prefix_target VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-			                         key, value);
+			auto updated = con.Query(
+			    "INSERT INTO prefix_target VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", key, value);
 			REQUIRE_FALSE(updated->HasError());
 			auto fetched = con.Query("SELECT v FROM prefix_target WHERE k=?", key);
 			REQUIRE_FALSE(fetched->HasError());
@@ -687,8 +725,8 @@ TEST_CASE("ART prefix comparisons preserve string hits and misses at word bounda
 			value++;
 		}
 		auto missing = base + "__missing__";
-		auto inserted = con.Query("INSERT INTO prefix_target VALUES (?, -7) ON CONFLICT(k) DO UPDATE SET v=excluded.v",
-		                          missing);
+		auto inserted =
+		    con.Query("INSERT INTO prefix_target VALUES (?, -7) ON CONFLICT(k) DO UPDATE SET v=excluded.v", missing);
 		REQUIRE_FALSE(inserted->HasError());
 		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM prefix_target") == int64_t(keys.size() + 1));
 		auto fetched = con.Query("SELECT v FROM prefix_target WHERE k=?", missing);
@@ -707,37 +745,39 @@ TEST_CASE("ART lookup dispatch preserves node types and terminal node identity",
 	ConflictQuery(con, "CREATE TABLE dispatch_target(k INTEGER)");
 	ConflictQuery(con, "CREATE UNIQUE INDEX dispatch_idx ON dispatch_target(k)");
 	con.context->RunFunctionInTransaction([&]() {
-		auto &table = Catalog::GetEntry<TableCatalogEntry>(*con.context, INVALID_CATALOG, DEFAULT_SCHEMA, "dispatch_target");
-		auto index = table.GetStorage().GetDataTableInfo()->GetIndexes().Find("dispatch_idx");
+		auto &table =
+		    Catalog::GetEntry<TableCatalogEntry>(*con.context, INVALID_CATALOG, DEFAULT_SCHEMA, "dispatch_target");
+		auto index = table.GetStorage().GetDataTableInfo()->GetIndexes().FindEntry("dispatch_idx");
 		REQUIRE(index);
-		auto &art = index->Cast<ART>();
-		IndexLock lock;
-		art.InitializeLock(lock);
+		auto handle = index->GetWriteHandle<ART>();
+		auto &art = *handle.operator->();
+		IndexLock lock(art);
 		data_t byte = 0;
 		ARTKey key(&byte, 1);
 		ARTKey empty_key;
-		Node empty;
+		NodePtr empty;
 		REQUIRE_FALSE(ARTOperator::Lookup(art, empty, empty_key, 0));
-		for (auto type : {NType::LEAF, NType::LEAF_INLINED, NType::NODE_7_LEAF, NType::NODE_15_LEAF,
-		                  NType::NODE_256_LEAF}) {
-			Node terminal;
+		for (auto type :
+		     {NType::LEAF, NType::LEAF_INLINED, NType::NODE_7_LEAF, NType::NODE_15_LEAF, NType::NODE_256_LEAF}) {
+			NodePtr terminal;
 			terminal.SetMetadata(static_cast<uint8_t>(type));
-			REQUIRE(ARTOperator::Lookup(art, terminal, empty_key, 0).get() == &terminal);
+			REQUIRE(ARTOperator::Lookup(art, terminal, empty_key, 0).Get() == terminal);
 		}
 		for (auto metadata : {1, 2, 3, 4, 5, 6, 42, 0}) {
-			Node gate;
+			NodePtr gate;
 			gate.SetMetadata(static_cast<uint8_t>(metadata | 0x80));
-			REQUIRE(ARTOperator::Lookup(art, gate, empty_key, 0).get() == &gate);
+			REQUIRE(ARTOperator::Lookup(art, gate, empty_key, 0).Get() == gate);
 		}
-		Node invalid;
+		NodePtr invalid;
 		invalid.SetMetadata(42);
 		REQUIRE_THROWS_WITH(ARTOperator::Lookup(art, invalid, key, 0),
-		                    Catch::Matchers::Contains("Invalid node type for GetChildInternal: 42."));
+		                    Catch::Matchers::Contains("Invalid node type for GetAllocatorIdx: 42."));
 		// Interleaved lookups must defer later errors and skip NULL lanes.
 		{
 			array<ARTKey, 8> batch_keys;
 			array<ARTOperator::LookupResult, 8> results;
-			for (idx_t i = 1; i < 8; i++) batch_keys[i] = key;
+			for (idx_t i = 1; i < 8; i++)
+				batch_keys[i] = key;
 			ARTOperator::LookupBatch(art, invalid, batch_keys.data(), 5, results);
 			REQUIRE_FALSE(results[0].leaf);
 			REQUIRE_FALSE(results[0].error);
@@ -745,15 +785,15 @@ TEST_CASE("ART lookup dispatch preserves node types and terminal node identity",
 				REQUIRE_FALSE(results[i].leaf);
 				REQUIRE(bool(results[i].error));
 				REQUIRE_THROWS_WITH(std::rethrow_exception(results[i].error),
-				                    Catch::Matchers::Contains("Invalid node type for GetChildInternal: 42."));
+				                    Catch::Matchers::Contains("Invalid node type for GetAllocatorIdx: 42."));
 			}
-			Node terminal;
+			NodePtr terminal;
 			terminal.SetMetadata(static_cast<uint8_t>(NType::LEAF_INLINED));
 			terminal.SetRowId(77);
 			ARTOperator::LookupBatch(art, terminal, batch_keys.data(), 8, results);
 			REQUIRE_FALSE(results[0].leaf);
 			for (idx_t i = 1; i < 8; i++) {
-				REQUIRE(results[i].leaf.get() == &terminal);
+				REQUIRE(results[i].leaf.Get() == terminal);
 				REQUIRE_FALSE(results[i].error);
 			}
 		}
@@ -761,14 +801,14 @@ TEST_CASE("ART lookup dispatch preserves node types and terminal node identity",
 		const idx_t capacities[] = {4, 16, 48, 256};
 		for (idx_t t = 0; t < 4; t++) {
 			INFO("internal node type: " << static_cast<int>(types[t]));
-			Node root;
-			Node::New(art, root, types[t]);
+			NodePtr root;
+			NodePtr::New(art, root, types[t]);
 			for (idx_t i = 0; i < capacities[t] - 1; i++) {
 				auto child_byte = static_cast<uint8_t>((i * 73) & 255);
-				Node child;
+				NodePtr child;
 				child.SetMetadata(static_cast<uint8_t>(NType::LEAF_INLINED));
 				child.SetRowId(1000 + child_byte);
-				Node::InsertChild(art, root, child_byte, child);
+				NodePtr::InsertChild(art, root, child_byte, child);
 			}
 			REQUIRE(root.GetType() == types[t]);
 			for (idx_t base = 0; base < 256; base += 8) {
@@ -782,27 +822,34 @@ TEST_CASE("ART lookup dispatch preserves node types and terminal node identity",
 				ARTOperator::LookupBatch(art, root, batch_keys.data(), 8, results);
 				for (idx_t i = 0; i < 8; i++) {
 					REQUIRE_FALSE(results[i].error);
-					REQUIRE(results[i].leaf.get() == ARTOperator::Lookup(art, root, batch_keys[i], 0).get());
+					auto expected = ARTOperator::Lookup(art, root, batch_keys[i], 0);
+					REQUIRE(bool(results[i].leaf) == bool(expected));
+					if (expected) {
+						REQUIRE(results[i].leaf.Get() == expected.Get());
+					}
 				}
 			}
 			for (idx_t b = 0; b < 256; b++) {
 				byte = static_cast<data_t>(b);
-				auto expected = root.GetChild(art, byte);
+				auto expected = root.GetChildNode(art, byte);
 				auto actual = ARTOperator::Lookup(art, root, key, 0);
-				REQUIRE(actual.get() == expected.get());
+				REQUIRE(bool(actual) == bool(expected));
 				if (actual) {
-					REQUIRE(actual->GetRowId() == row_t(1000 + b));
+					REQUIRE(actual.Get() == expected.Get());
+				}
+				if (actual) {
+					REQUIRE(actual.Get().GetRowId() == row_t(1000 + b));
 				}
 			}
 			// Small nodes retain an entry for an empty child and must report corruption.
-			root.ReplaceChild(art, 0, Node());
+			root.ReplaceChild(art, 0, NodePtr());
 			byte = 0;
 			if (types[t] == NType::NODE_256) {
 				REQUIRE_FALSE(ARTOperator::Lookup(art, root, key, 0));
 			} else {
 				REQUIRE_THROWS_AS(ARTOperator::Lookup(art, root, key, 0), InternalException);
 			}
-			Node::FreeNode(art, root);
+			NodePtr::FreeNode(art, root);
 		}
 	});
 }
@@ -813,13 +860,14 @@ TEST_CASE("ART buffer lookup pins survive collisions and unwind before allocator
 	ConflictQuery(con, "CREATE TABLE buffer_pin_target(k INTEGER)");
 	ConflictQuery(con, "CREATE UNIQUE INDEX buffer_pin_idx ON buffer_pin_target(k)");
 	con.context->RunFunctionInTransaction([&]() {
-		auto &table = Catalog::GetEntry<TableCatalogEntry>(*con.context, INVALID_CATALOG, DEFAULT_SCHEMA, "buffer_pin_target");
-		auto index = table.GetStorage().GetDataTableInfo()->GetIndexes().Find("buffer_pin_idx");
+		auto &table =
+		    Catalog::GetEntry<TableCatalogEntry>(*con.context, INVALID_CATALOG, DEFAULT_SCHEMA, "buffer_pin_target");
+		auto index = table.GetStorage().GetDataTableInfo()->GetIndexes().FindEntry("buffer_pin_idx");
 		REQUIRE(index);
-		auto &art = index->Cast<ART>();
-		IndexLock lock;
-		art.InitializeLock(lock);
-		auto &blocks = Node::GetAllocator(art, NType::NODE_256).block_manager;
+		auto handle = index->GetWriteHandle<ART>();
+		auto &art = *handle.operator->();
+		IndexLock lock(art);
+		auto &blocks = NodePtr::GetAllocator(art, NType::NODE_256).block_manager;
 		// Two segments per buffer force 300 buffers, exceeding the 256-entry cache bound.
 		FixedSizeAllocator allocator(blocks.GetBlockSize() / 3, blocks);
 		std::vector<IndexPointer> pointers;
@@ -848,7 +896,8 @@ TEST_CASE("ART buffer lookup pins survive collisions and unwind before allocator
 			throw InvalidInputException("exercise cache cleanup");
 		} catch (const InvalidInputException &) {
 		}
-		for (auto ptr : pointers) allocator.Free(ptr);
+		for (auto ptr : pointers)
+			allocator.Free(ptr);
 		allocator.Reset();
 		auto ptr = allocator.New();
 		Store<uint64_t>(123, allocator.Get(ptr, true));
@@ -865,7 +914,9 @@ TEST_CASE("Large Merger buffer reuse survives cold indexes rollback and checkpoi
 		DuckDB db(path);
 		Connection con(db);
 		ConflictQuery(con, "CREATE TABLE buffer_merge_target(k VARCHAR PRIMARY KEY, v BIGINT)");
-		ConflictQuery(con, "INSERT INTO buffer_merge_target SELECT repeat(md5(i::VARCHAR),4) || i::VARCHAR, -1 FROM range(8193) t(i)");
+		ConflictQuery(
+		    con,
+		    "INSERT INTO buffer_merge_target SELECT repeat(md5(i::VARCHAR),4) || i::VARCHAR, -1 FROM range(8193) t(i)");
 		ConflictQuery(con, "CHECKPOINT");
 	}
 	{
@@ -911,7 +962,8 @@ TEST_CASE("Large Merger buffer reuse survives cold indexes rollback and checkpoi
 	DeleteDatabase(path);
 }
 
-TEST_CASE("Large Merger conflict verification reports the first input error after nulls", "[merger][bufferreuse][interleave]") {
+TEST_CASE("Large Merger conflict verification reports the first input error after nulls",
+          "[merger][bufferreuse][interleave]") {
 	DuckDB db(nullptr);
 	Connection con(db);
 	ConflictQuery(con, "CREATE TABLE first_error_target(id BIGINT PRIMARY KEY, u BIGINT UNIQUE)");
@@ -940,9 +992,7 @@ TEST_CASE("Large Merger conflict verification reports the first input error afte
 	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM first_error_target") == 8193);
 	ConflictQuery(con, "CHECKPOINT");
 }
-// end Anybase changes
 
-// start Anybase changes
 TEST_CASE("Merger reuses update state across global and shuffled local targets", "[merger][updatereuse]") {
 	DuckDB db(nullptr);
 	Connection con(db);
@@ -950,15 +1000,18 @@ TEST_CASE("Merger reuses update state across global and shuffled local targets",
 	const idx_t local = STANDARD_VECTOR_SIZE * 2 + 19;
 	const idx_t total = committed + local;
 	GroupingQuery(con, "CREATE TABLE reuse_mixed(id BIGINT PRIMARY KEY, n BIGINT CHECK(n >= 0), s VARCHAR)");
-	GroupingQuery(con, "INSERT INTO reuse_mixed SELECT i, 0, 'initial' FROM range(" + std::to_string(committed) + ") t(i)");
+	GroupingQuery(con,
+	              "INSERT INTO reuse_mixed SELECT i, 0, 'initial' FROM range(" + std::to_string(committed) + ") t(i)");
 	GroupingQuery(con, "BEGIN");
-	GroupingQuery(con, "INSERT INTO reuse_mixed SELECT i, 0, 'initial' FROM range(" + std::to_string(committed) + ", " + std::to_string(total) + ") t(i)");
+	GroupingQuery(con, "INSERT INTO reuse_mixed SELECT i, 0, 'initial' FROM range(" + std::to_string(committed) + ", " +
+	                       std::to_string(total) + ") t(i)");
 	std::vector<idx_t> order(total);
 	std::iota(order.begin(), order.end(), 0);
 	std::mt19937 rng(20261021);
 	std::shuffle(order.begin(), order.end(), rng);
 	DataChunk batch;
-	batch.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR}, total);
+	batch.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR},
+	                 total);
 	batch.SetCardinality(total);
 	for (idx_t r = 0; r < total; r++) {
 		auto id = order[r];
@@ -972,7 +1025,8 @@ TEST_CASE("Merger reuses update state across global and shuffled local targets",
 		merger.Close();
 	}
 	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_mixed") == int64_t(total));
-	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_mixed WHERE n IS DISTINCT FROM CASE WHEN id % 7 = 0 THEN NULL ELSE id * 3 END OR s <> 'long updated payload for target ' || id::VARCHAR") == 0);
+	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_mixed WHERE n IS DISTINCT FROM CASE WHEN id % 7 = 0 THEN "
+	                            "NULL ELSE id * 3 END OR s <> 'long updated payload for target ' || id::VARCHAR") == 0);
 	GroupingQuery(con, "ROLLBACK");
 	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_mixed") == int64_t(committed));
 	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_mixed WHERE n <> 0 OR s <> 'initial'") == 0);
@@ -996,9 +1050,15 @@ TEST_CASE("Merger reuses update state across global and shuffled local targets",
 
 TEST_CASE("Merger fetch reuse preserves compressed nullable columns and skipped vectors", "[merger][updatereuse]") {
 	string compression;
-	SECTION("Uncompressed") { compression = "uncompressed"; }
-	SECTION("Run length encoding") { compression = "rle"; }
-	SECTION("Bit packing") { compression = "bitpacking"; }
+	SECTION("Uncompressed") {
+		compression = "uncompressed";
+	}
+	SECTION("Run length encoding") {
+		compression = "rle";
+	}
+	SECTION("Bit packing") {
+		compression = "bitpacking";
+	}
 	auto path = TestCreatePath("merger_fetch_reuse_" + compression + ".db");
 	DeleteDatabase(path);
 	const idx_t rows = DEFAULT_ROW_GROUP_SIZE + 37;
@@ -1007,7 +1067,9 @@ TEST_CASE("Merger fetch reuse preserves compressed nullable columns and skipped 
 		Connection con(db);
 		GroupingQuery(con, "SET force_compression='" + compression + "'");
 		GroupingQuery(con, "CREATE TABLE reuse_disk(id BIGINT PRIMARY KEY, n BIGINT, v INTEGER, s VARCHAR)");
-		GroupingQuery(con, "INSERT INTO reuse_disk SELECT i, CASE WHEN i % 5 = 0 THEN NULL ELSE i % 100 END, CASE WHEN i % 3 = 0 THEN NULL ELSE 7 END, 'initial long payload' FROM range(" + std::to_string(rows) + ") t(i)");
+		GroupingQuery(con, "INSERT INTO reuse_disk SELECT i, CASE WHEN i % 5 = 0 THEN NULL ELSE i % 100 END, CASE WHEN "
+		                   "i % 3 = 0 THEN NULL ELSE 7 END, 'initial long payload' FROM range(" +
+		                       std::to_string(rows) + ") t(i)");
 		GroupingQuery(con, "CHECKPOINT");
 	}
 	{
@@ -1015,11 +1077,14 @@ TEST_CASE("Merger fetch reuse preserves compressed nullable columns and skipped 
 		Connection con(db);
 		std::vector<idx_t> ids;
 		for (idx_t i = 0; i < rows; i++) {
-			if ((i / STANDARD_VECTOR_SIZE) % 3 != 1) ids.push_back(i);
+			if ((i / STANDARD_VECTOR_SIZE) % 3 != 1)
+				ids.push_back(i);
 		}
 		std::reverse(ids.begin(), ids.end());
 		DataChunk batch;
-		batch.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::INTEGER, LogicalType::VARCHAR}, ids.size());
+		batch.Initialize(Allocator::DefaultAllocator(),
+		                 {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::INTEGER, LogicalType::VARCHAR},
+		                 ids.size());
 		batch.SetCardinality(ids.size());
 		for (idx_t r = 0; r < ids.size(); r++) {
 			auto id = ids[r];
@@ -1036,7 +1101,12 @@ TEST_CASE("Merger fetch reuse preserves compressed nullable columns and skipped 
 		GroupingQuery(con, "BEGIN");
 		merge();
 		GroupingQuery(con, "ROLLBACK");
-		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_disk WHERE n IS DISTINCT FROM CASE WHEN id % 5 = 0 THEN NULL ELSE id % 100 END OR v IS DISTINCT FROM CASE WHEN id % 3 = 0 THEN NULL ELSE 7 END OR s <> 'initial long payload'") == 0);
+		REQUIRE(
+		    ConflictScalar(
+		        con,
+		        "SELECT count(*) FROM reuse_disk WHERE n IS DISTINCT FROM CASE WHEN id % 5 = 0 THEN NULL ELSE id % 100 "
+		        "END OR v IS DISTINCT FROM CASE WHEN id % 3 = 0 THEN NULL ELSE 7 END OR s <> 'initial long payload'") ==
+		    0);
 		merge();
 		GroupingQuery(con, "CHECKPOINT");
 	}
@@ -1044,7 +1114,18 @@ TEST_CASE("Merger fetch reuse preserves compressed nullable columns and skipped 
 		DuckDB db(path);
 		Connection con(db);
 		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_disk") == int64_t(rows));
-		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM reuse_disk WHERE n IS DISTINCT FROM CASE WHEN (id // " + std::to_string(STANDARD_VECTOR_SIZE) + ") % 3 = 1 THEN CASE WHEN id % 5 = 0 THEN NULL ELSE id % 100 END ELSE CASE WHEN id % 7 = 0 THEN NULL ELSE id * 11 END END OR v IS DISTINCT FROM CASE WHEN (id // " + std::to_string(STANDARD_VECTOR_SIZE) + ") % 3 = 1 THEN CASE WHEN id % 3 = 0 THEN NULL ELSE 7 END ELSE CASE WHEN id % 11 = 0 THEN NULL ELSE 99 END END OR s <> CASE WHEN (id // " + std::to_string(STANDARD_VECTOR_SIZE) + ") % 3 = 1 THEN 'initial long payload' ELSE 'updated long payload for ' || id::VARCHAR END") == 0);
+		REQUIRE(
+		    ConflictScalar(
+		        con, "SELECT count(*) FROM reuse_disk WHERE n IS DISTINCT FROM CASE WHEN (id // " +
+		                 std::to_string(STANDARD_VECTOR_SIZE) +
+		                 ") % 3 = 1 THEN CASE WHEN id % 5 = 0 THEN NULL ELSE id % 100 END ELSE CASE WHEN id % 7 = 0 "
+		                 "THEN NULL ELSE id * 11 END END OR v IS DISTINCT FROM CASE WHEN (id // " +
+		                 std::to_string(STANDARD_VECTOR_SIZE) +
+		                 ") % 3 = 1 THEN CASE WHEN id % 3 = 0 THEN NULL ELSE 7 END ELSE CASE WHEN id % 11 = 0 THEN "
+		                 "NULL ELSE 99 END END OR s <> CASE WHEN (id // " +
+		                 std::to_string(STANDARD_VECTOR_SIZE) +
+		                 ") % 3 = 1 THEN 'initial long payload' ELSE 'updated long payload for ' || id::VARCHAR END") ==
+		    0);
 	}
 	DeleteDatabase(path);
 }
@@ -1066,8 +1147,8 @@ TEST_CASE("Merger validity no-op guard preserves overlays snapshots and rollback
 			for (idx_t i = 0; i < rows; i++) {
 				auto id = rows - 1 - i;
 				batch.SetValue(0, i, Value::BIGINT(id));
-				batch.SetValue(1, i, nulls && id % 3 == 0 ? Value(LogicalType::BIGINT)
-				                                              : Value::BIGINT(generation + id));
+				batch.SetValue(1, i,
+				               nulls && id % 3 == 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(generation + id));
 			}
 			Merger merger(con, "validity_noop");
 			merger.AppendDataChunk(batch);
@@ -1092,7 +1173,8 @@ TEST_CASE("Merger validity no-op guard preserves overlays snapshots and rollback
 		REQUIRE(reader.Query("UPDATE validity_noop SET n=NULL WHERE id=0")->HasError());
 		GroupingQuery(reader, "ROLLBACK");
 		GroupingQuery(con, "COMMIT");
-		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM validity_noop WHERE n IS DISTINCT FROM CASE WHEN id%3=0 THEN NULL ELSE id+2000 END") == 0);
+		REQUIRE(ConflictScalar(con, "SELECT count(*) FROM validity_noop WHERE n IS DISTINCT FROM CASE WHEN id%3=0 THEN "
+		                            "NULL ELSE id+2000 END") == 0);
 		merge(4000, false);
 		GroupingQuery(con, "CHECKPOINT");
 		merge(5000, false); // Re-enter the no-overlay path after checkpointing.
@@ -1110,8 +1192,10 @@ TEST_CASE("Merger numeric gather refreshes validity and checks constraints", "[m
 	DuckDB db(nullptr);
 	Connection con(db);
 	const idx_t rows = STANDARD_VECTOR_SIZE * 3 + 17;
-	GroupingQuery(con, "CREATE TABLE gather_numeric(id BIGINT PRIMARY KEY, n BIGINT CHECK(n>=0), d DOUBLE, u USMALLINT)");
-	GroupingQuery(con, "INSERT INTO gather_numeric SELECT i, i, i::DOUBLE, (i%65535)::USMALLINT FROM range(" + std::to_string(rows) + ") t(i)");
+	GroupingQuery(con,
+	              "CREATE TABLE gather_numeric(id BIGINT PRIMARY KEY, n BIGINT CHECK(n>=0), d DOUBLE, u USMALLINT)");
+	GroupingQuery(con, "INSERT INTO gather_numeric SELECT i, i, i::DOUBLE, (i%65535)::USMALLINT FROM range(" +
+	                       std::to_string(rows) + ") t(i)");
 	auto merge = [&](bool invalid) {
 		DataChunk batch;
 		batch.Initialize(Allocator::DefaultAllocator(),
@@ -1120,9 +1204,10 @@ TEST_CASE("Merger numeric gather refreshes validity and checks constraints", "[m
 		for (idx_t i = 0; i < rows; i++) {
 			auto id = rows - 1 - i;
 			batch.SetValue(0, i, Value::BIGINT(id));
-			batch.SetValue(1, i, invalid && id == rows - 1 ? Value::BIGINT(-1)
-				                         : (id / STANDARD_VECTOR_SIZE) % 2 == 0 ? Value(LogicalType::BIGINT)
-				                                                                         : Value::BIGINT(id + 1000000));
+			batch.SetValue(1, i,
+			               invalid && id == rows - 1              ? Value::BIGINT(-1)
+			               : (id / STANDARD_VECTOR_SIZE) % 2 == 0 ? Value(LogicalType::BIGINT)
+			                                                      : Value::BIGINT(id + 1000000));
 			batch.SetValue(2, i, Value::DOUBLE(double(id) + 0.5));
 			batch.SetValue(3, i, Value::USMALLINT((id + 3) % 65535));
 		}
@@ -1133,11 +1218,16 @@ TEST_CASE("Merger numeric gather refreshes validity and checks constraints", "[m
 	GroupingQuery(con, "BEGIN");
 	REQUIRE_THROWS(merge(true));
 	GroupingQuery(con, "ROLLBACK");
-	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE n IS DISTINCT FROM id OR d<>id OR u<>id%65535") == 0);
+	REQUIRE(ConflictScalar(
+	            con, "SELECT count(*) FROM gather_numeric WHERE n IS DISTINCT FROM id OR d<>id OR u<>id%65535") == 0);
 	merge(false);
-	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE n IS DISTINCT FROM CASE WHEN (id // " + std::to_string(STANDARD_VECTOR_SIZE) + ")%2=0 THEN NULL ELSE id+1000000 END OR d<>id+0.5 OR u<>(id+3)%65535") == 0);
+	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE n IS DISTINCT FROM CASE WHEN (id // " +
+	                                std::to_string(STANDARD_VECTOR_SIZE) +
+	                                ")%2=0 THEN NULL ELSE id+1000000 END OR d<>id+0.5 OR u<>(id+3)%65535") == 0);
 	// Updated values lie outside the old range: statistics must not prune matching rows.
-	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE n>=1000000") == int64_t(STANDARD_VECTOR_SIZE + 17));
-	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE d>=" + std::to_string(rows - 1) + ".5") == 1);
+	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE n>=1000000") ==
+	        int64_t(STANDARD_VECTOR_SIZE + 17));
+	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE d>=" + std::to_string(rows - 1) + ".5") ==
+	        1);
 }
-// end Anybase changes
+//end Anybase changes

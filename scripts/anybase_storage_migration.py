@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# //begin Anybase changes
 """Validate and migrate a quiescent, checkpointed fork database to a separate copy.
 
 Only the destination copy is opened with the new writer. The two libraries run
@@ -251,3 +252,4 @@ if __name__ == "__main__":
     except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print(str(error), file=sys.stderr)
         sys.exit(1)
+# //end Anybase changes

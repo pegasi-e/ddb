@@ -1,14 +1,20 @@
+#include "duckdb/common/vector/list_vector.hpp"
+#include "duckdb/common/vector/map_vector.hpp"
+#include "duckdb/common/vector/struct_vector.hpp"
 #include "duckdb/storage/table/variant_column_data.hpp"
-#include "duckdb/storage/table/struct_column_data.hpp"
+
 #include "duckdb/common/serializer/deserializer.hpp"
-#include "duckdb/storage/table/column_checkpoint_state.hpp"
-#include "duckdb/storage/table/append_state.hpp"
-#include "duckdb/storage/table/scan_state.hpp"
-#include "duckdb/storage/statistics/variant_stats.hpp"
-#include "duckdb/storage/statistics/struct_stats.hpp"
 #include "duckdb/function/variant/variant_shredding.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/storage/statistics/struct_stats.hpp"
+#include "duckdb/storage/statistics/variant_stats.hpp"
+#include "duckdb/storage/table/append_state.hpp"
+#include "duckdb/storage/table/column_checkpoint_state.hpp"
+#include "duckdb/storage/table/data_table_info.hpp"
+#include "duckdb/storage/table/scan_state.hpp"
+#include "duckdb/storage/table/struct_column_data.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/main/config.hpp"
 
 namespace duckdb {
 
@@ -32,11 +38,8 @@ VariantColumnData::VariantColumnData(BlockManager &block_manager, DataTableInfo 
 }
 
 bool FindShreddedColumnInternal(const ColumnData &shredded, reference<const BaseStatistics> &stats,
-                                reference<const StorageIndex> &path_iter, ColumnIndex &out) {
-	auto &path = path_iter.get();
-	D_ASSERT(!path.HasPrimaryIndex());
-	auto &field_name = path.GetFieldName();
-	if (!path.HasChildren()) {
+                                optional_ptr<const StorageIndex> path_iter, ColumnIndex &out, LogicalType &root_type) {
+	if (!path_iter) {
 		// end of the line
 		if (!VariantShreddedStats::IsFullyShredded(stats.get())) {
 			//! Child isn't fully shredded, can't use it
@@ -50,6 +53,9 @@ bool FindShreddedColumnInternal(const ColumnData &shredded, reference<const Base
 		}
 		return true;
 	}
+	auto &path = *path_iter;
+	D_ASSERT(!path.HasPrimaryIndex());
+	auto &field_name = path.GetFieldName();
 	if (shredded.type.id() != LogicalTypeId::STRUCT) {
 		// we're looking for a sub-field but this is a primitive type - not a match
 		return false;
@@ -76,7 +82,7 @@ bool FindShreddedColumnInternal(const ColumnData &shredded, reference<const Base
 	auto &object_children = StructType::GetChildTypes(typed_value.type);
 	optional_idx opt_index;
 	for (idx_t i = 0; i < object_children.size(); i++) {
-		if (StringUtil::CIEquals(field_name, object_children[i].first)) {
+		if (field_name == object_children[i].first.GetIdentifierName()) {
 			opt_index = i;
 			break;
 		}
@@ -96,8 +102,17 @@ bool FindShreddedColumnInternal(const ColumnData &shredded, reference<const Base
 	auto &child_column = typed_value_index.GetChildIndex(0);
 
 	// recurse
-	path_iter = path.GetChildIndex(0);
-	return FindShreddedColumnInternal(object_field, stats, path_iter, child_column);
+	optional_ptr<const StorageIndex> next_path;
+	if (path.HasChildren()) {
+		next_path = path.GetChildIndex(0);
+	}
+	if (!FindShreddedColumnInternal(object_field, stats, next_path, child_column, root_type)) {
+		return false;
+	}
+	if (!next_path && path.HasType()) {
+		root_type = path.GetType();
+	}
+	return true;
 }
 
 bool VariantColumnData::PushdownShreddedFieldExtract(const StorageIndex &variant_extract,
@@ -116,8 +131,8 @@ bool VariantColumnData::PushdownShreddedFieldExtract(const StorageIndex &variant
 	ColumnIndex column_index(0);
 
 	reference<const BaseStatistics> shredded_stats(VariantStats::GetShreddedStats(variant_stats));
-	reference<const StorageIndex> path_iter(variant_extract);
-	if (!FindShreddedColumnInternal(shredded, shredded_stats, path_iter, column_index)) {
+	LogicalType root_type;
+	if (!FindShreddedColumnInternal(shredded, shredded_stats, variant_extract, column_index, root_type)) {
 		return false;
 	}
 	if (shredded_stats.get().GetType().IsNested()) {
@@ -125,8 +140,14 @@ bool VariantColumnData::PushdownShreddedFieldExtract(const StorageIndex &variant
 		//! (Since the shredded representation for OBJECT/ARRAY is interleaved with 'untyped_value_index' fields)
 		return false;
 	}
+	if (root_type.id() != LogicalTypeId::INVALID) {
+		if (!VariantUtils::ShreddedCastMatchesVariantCast(shredded_stats.get().GetType(), root_type)) {
+			//! The cast has to be applied to the VARIANT
+			return false;
+		}
+		column_index.SetPushdownExtractType(shredded.type, root_type);
+	}
 
-	column_index.SetPushdownExtractType(shredded.type, path_iter.get().GetType());
 	out_struct_extract = StorageIndex::FromColumnIndex(column_index);
 	return true;
 }
@@ -142,12 +163,10 @@ void VariantColumnData::CreateScanStates(ColumnScanState &state) {
 	state.child_states.emplace_back(state.parent);
 	state.child_states[1].Initialize(state.context, unshredded_type, state.scan_options);
 
-	const bool is_pushed_down_cast =
-	    state.storage_index.HasType() && state.storage_index.GetScanType().id() != LogicalTypeId::VARIANT;
 	if (IsShredded()) {
 		auto &shredded_column = sub_columns[1];
 		state.child_states.emplace_back(state.parent);
-		if (state.storage_index.IsPushdownExtract() && is_pushed_down_cast) {
+		if (state.storage_index.IsPushdownExtract()) {
 			StorageIndex struct_extract;
 			if (PushdownShreddedFieldExtract(state.storage_index.GetChildIndex(0), struct_extract)) {
 				//! Shredded field exists and is fully shredded,
@@ -217,11 +236,8 @@ idx_t VariantColumnData::ScanWithCallback(
         &callback) const {
 	if (state.storage_index.IsPushdownExtract()) {
 		if (IsShredded() && state.child_states[2].storage_index.IsPushdownExtract()) {
-			//! FIXME: We could also push down the extract if we're returning VARIANT
 			//! Then we can do the unshredding on the extracted data, rather than falling back to unshredding+extracting
 			//! This invariant is ensured by CreateScanStates
-			D_ASSERT(result.GetType().id() != LogicalTypeId::VARIANT);
-
 			//! In the initialize we have verified that the field exists and the data is fully shredded (for this
 			//! rowgroup) We have created a scan state that performs a 'struct_extract' in the shredded data, to extract
 			//! the requested field.s
@@ -231,17 +247,8 @@ idx_t VariantColumnData::ScanWithCallback(
 				//! LIST(STRUCT(typed_value <child_type>, untyped_value_index UINTEGER))
 				//! We need to transform this to:
 				//! LIST(<child_type>)
-
-				auto &list_child = ListVector::GetEntry(result);
-				D_ASSERT(list_child.GetType().id() == LogicalTypeId::STRUCT);
-				D_ASSERT(StructType::GetChildCount(list_child.GetType()) == 2);
-
-				auto &typed_value = *StructVector::GetEntries(list_child)[TYPED_VALUE_INDEX];
-				auto list_res = Vector(LogicalType::LIST(typed_value.GetType()));
-				ListVector::SetListSize(list_res, ListVector::GetListSize(result));
-				list_res.CopyBuffer(result);
-				ListVector::GetEntry(list_res).Reference(typed_value);
-				return res;
+				// FIXME: this is never called right now
+				throw InternalException("this is never called right");
 			}
 			return res;
 		}
@@ -252,11 +259,12 @@ idx_t VariantColumnData::ScanWithCallback(
 			auto unshredding_intermediate = CreateUnshreddingIntermediate(target_count);
 			auto &child_vectors = StructVector::GetEntries(unshredding_intermediate);
 
-			callback(*sub_columns[0], state.child_states[1], *child_vectors[0], target_count);
-			callback(*sub_columns[1], state.child_states[2], *child_vectors[1], target_count);
+			callback(*sub_columns[0], state.child_states[1], child_vectors[0], target_count);
+			callback(*sub_columns[1], state.child_states[2], child_vectors[1], target_count);
 			scan_count = callback(*validity, state.child_states[0], unshredding_intermediate, target_count);
 
-			VariantColumnData::UnshredVariantData(unshredding_intermediate, intermediate, target_count);
+			FlatVector::SetSize(unshredding_intermediate, count_t(scan_count));
+			intermediate.Shred(unshredding_intermediate, scan_count);
 		} else {
 			scan_count = callback(*validity, state.child_states[0], intermediate, target_count);
 			callback(*sub_columns[0], state.child_states[1], intermediate, target_count);
@@ -286,7 +294,6 @@ idx_t VariantColumnData::ScanWithCallback(
 			input.Reset();
 			target.Reset();
 			input.data[0].Reference(extract_intermediate);
-			input.SetCardinality(scan_count);
 			executor.Execute(input, target);
 			result.Reference(target.data[0]);
 		} else {
@@ -298,11 +305,12 @@ idx_t VariantColumnData::ScanWithCallback(
 			auto intermediate = CreateUnshreddingIntermediate(target_count);
 			auto &child_vectors = StructVector::GetEntries(intermediate);
 
-			callback(*sub_columns[0], state.child_states[1], *child_vectors[0], target_count);
-			callback(*sub_columns[1], state.child_states[2], *child_vectors[1], target_count);
+			callback(*sub_columns[0], state.child_states[1], child_vectors[0], target_count);
+			callback(*sub_columns[1], state.child_states[2], child_vectors[1], target_count);
 			auto scan_count = callback(*validity, state.child_states[0], intermediate, target_count);
 
-			VariantColumnData::UnshredVariantData(intermediate, result, target_count);
+			FlatVector::SetSize(intermediate, count_t(scan_count));
+			result.Shred(intermediate, scan_count);
 			return scan_count;
 		}
 		auto scan_count = callback(*validity, state.child_states[0], result, target_count);
@@ -320,10 +328,15 @@ idx_t VariantColumnData::Scan(TransactionData transaction, idx_t vector_index, C
 }
 
 idx_t VariantColumnData::ScanCount(ColumnScanState &state, Vector &result, idx_t count, idx_t result_offset) {
-	return ScanWithCallback(state, result, count,
-	                        [&](ColumnData &col, ColumnScanState &child_state, Vector &target_vector, idx_t count) {
-		                        return col.ScanCount(child_state, target_vector, count, result_offset);
-	                        });
+	if (result_offset > 0) {
+		throw InternalException("VariantColumnData::ScanCount not supported with result_offset > 0");
+	}
+	auto result_count = ScanWithCallback(
+	    state, result, count, [&](ColumnData &col, ColumnScanState &child_state, Vector &target_vector, idx_t count) {
+		    return col.ScanCount(child_state, target_vector, count, result_offset);
+	    });
+	result.Flatten();
+	return result_count;
 }
 
 void VariantColumnData::Skip(ColumnScanState &state, idx_t count) {
@@ -337,12 +350,14 @@ void VariantColumnData::Skip(ColumnScanState &state, idx_t count) {
 
 void VariantColumnData::InitializeAppend(ColumnAppendState &state) {
 	ColumnAppendState validity_append;
+	validity_append.transient = state.transient;
 	validity->InitializeAppend(validity_append);
 	state.child_appends.push_back(std::move(validity_append));
 
 	for (idx_t i = 0; i < sub_columns.size(); i++) {
 		auto &sub_column = sub_columns[i];
 		ColumnAppendState child_append;
+		child_append.transient = state.transient;
 		sub_column->InitializeAppend(child_append);
 		state.child_appends.push_back(std::move(child_append));
 	}
@@ -361,49 +376,39 @@ struct VariantShreddedAppendInput {
 
 } // namespace
 
-static void AppendShredded(Vector &input, Vector &append_vector, idx_t count, VariantShreddedAppendInput &append_data) {
-	D_ASSERT(append_vector.GetType().id() == LogicalTypeId::STRUCT);
-	auto &child_vectors = StructVector::GetEntries(append_vector);
-	D_ASSERT(child_vectors.size() == 2);
-
-	//! Create the new column data for the shredded data
-	VariantColumnData::ShredVariantData(input, append_vector, count);
-	auto &unshredded_vector = *child_vectors[0];
-	auto &shredded_vector = *child_vectors[1];
-
-	auto &unshredded = append_data.unshredded;
-	auto &shredded = append_data.shredded;
-
-	auto &unshredded_stats = append_data.unshredded_stats;
-	auto &shredded_stats = append_data.shredded_stats;
-
-	auto &unshredded_append_state = append_data.unshredded_append_state;
-	auto &shredded_append_state = append_data.shredded_append_state;
-
-	unshredded.Append(unshredded_stats, unshredded_append_state, unshredded_vector, count);
-	shredded.Append(shredded_stats, shredded_append_state, shredded_vector, count);
-}
-
-void VariantColumnData::Append(BaseStatistics &stats, ColumnAppendState &state, Vector &vector, idx_t count) {
+void VariantColumnData::Append(ColumnAppendState &state, const Vector &vector, idx_t count) {
 	if (vector.GetVectorType() != VectorType::FLAT_VECTOR) {
-		Vector append_vector(vector);
-		append_vector.Flatten(count);
-		Append(stats, state, append_vector, count);
+		Vector append_vector(Vector::Ref(vector));
+		append_vector.Flatten();
+		Append(state, append_vector, count);
 		return;
 	}
 
 	// append the null values
-	validity->Append(stats, state.child_appends[0], vector, count);
+	validity->Append(state.child_appends[0], vector, count);
 
 	if (IsShredded()) {
 		throw InternalException("Can't append to a shredded VariantColumnData");
 	} else {
 		for (idx_t i = 0; i < sub_columns.size(); i++) {
-			sub_columns[i]->Append(VariantStats::GetUnshreddedStats(stats), state.child_appends[i + 1], vector, count);
+			sub_columns[i]->Append(state.child_appends[i + 1], vector, count);
 		}
-		VariantStats::MarkAsNotShredded(stats);
 	}
 	this->count += count;
+}
+
+void VariantColumnData::FinalizeAppend(ColumnDataFinalizeAppendState &finalize_state, ColumnAppendState &state) {
+	validity->FinalizeAppendLocked(finalize_state, state.child_appends[0]);
+
+	for (idx_t i = 0; i < sub_columns.size(); i++) {
+		ColumnDataFinalizeAppendState child_finalize_state(finalize_state, LogicalTypeId::VARIANT);
+		sub_columns[i]->FinalizeAppend(child_finalize_state, state.child_appends[i + 1]);
+	}
+	if (!IsShredded()) {
+		for (auto &stats_ref : finalize_state.global_stats) {
+			VariantStats::MarkAsNotShredded(stats_ref.get());
+		}
+	}
 }
 
 void VariantColumnData::RevertAppend(row_t new_count) {
@@ -419,12 +424,12 @@ idx_t VariantColumnData::Fetch(ColumnScanState &state, row_t row_id, Vector &res
 	throw NotImplementedException("VARIANT Fetch");
 }
 
-void VariantColumnData::Update(TransactionData transaction, DataTable &data_table, idx_t column_index,
+void VariantColumnData::Update(TransactionData transaction, DuckTableEntry &table_entry, idx_t column_index,
                                Vector &update_vector, row_t *row_ids, idx_t update_count, idx_t row_group_start) {
 	throw NotImplementedException("VARIANT Update is not supported.");
 }
 
-void VariantColumnData::UpdateColumn(TransactionData transaction, DataTable &data_table,
+void VariantColumnData::UpdateColumn(TransactionData transaction, DuckTableEntry &table_entry,
                                      const vector<column_t> &column_path, Vector &update_vector, row_t *row_ids,
                                      idx_t update_count, idx_t depth, idx_t row_group_start) {
 	throw NotImplementedException("VARIANT Update Column is not supported");
@@ -434,75 +439,90 @@ unique_ptr<BaseStatistics> VariantColumnData::GetUpdateStatistics() {
 	return nullptr;
 }
 
-void VariantColumnData::FetchRow(TransactionData transaction, ColumnFetchState &state,
-                                 const StorageIndex &storage_index, row_t row_id, Vector &result, idx_t result_idx, bool fetch_current_update) {
+void VariantColumnData::FetchRows(TransactionData transaction, ColumnFetchState &state,
+                                  const StorageIndex &storage_index, const idx_t *offsets, const SelectionVector &sel,
+                                  //begin Anybase changes
+                                  idx_t fetch_count, Vector &result, idx_t result_offset, bool fetch_current_update) {
+                                  //end Anybase changes
 	if (storage_index.IsPushdownExtract() && IsShredded()) {
 		StorageIndex struct_extract;
 		if (PushdownShreddedFieldExtract(storage_index.GetChildIndex(0), struct_extract)) {
 			//! Shredded field exists and is fully shredded,
 			//! add the storage index to create a pushed-down 'struct_extract' to get the leaf
-			sub_columns[1]->FetchRow(transaction, state, struct_extract, row_id, result, result_idx, fetch_current_update);
+			sub_columns[1]->FetchRows(transaction, state, struct_extract, offsets, sel, fetch_count, result,
+			                          //begin Anybase changes
+			                          result_offset, fetch_current_update);
+			                          //end Anybase changes
 			return;
 		}
 	}
-	Vector variant_vec(LogicalType::VARIANT(), result_idx + 1);
-	validity->FetchRow(transaction, state, storage_index, row_id, variant_vec, result_idx, fetch_current_update);
-	if (IsShredded()) {
-		auto intermediate = CreateUnshreddingIntermediate(result_idx + 1);
-		auto &child_vectors = StructVector::GetEntries(intermediate);
-		// fetch the validity state
-		// fetch the sub-column states
-		StorageIndex empty(0);
-		for (idx_t i = 0; i < sub_columns.size(); i++) {
-			sub_columns[i]->FetchRow(transaction, state, empty, row_id, *child_vectors[i], result_idx, fetch_current_update);
+
+	for (idx_t idx = 0; idx < fetch_count; idx++) {
+		const idx_t offset = offsets[sel.get_index(idx)];
+		const idx_t result_idx = result_offset + idx;
+		Vector variant_vec(LogicalType::VARIANT(), 1);
+		validity->FetchRowsAtSegmentLevel(transaction, state, &offset, *FlatVector::IncrementalSelectionVector(),
+		                                  //begin Anybase changes
+		                                  /*count=*/1, variant_vec, 0, fetch_current_update);
+		                                  //end Anybase changes
+		if (IsShredded()) {
+			auto intermediate = CreateUnshreddingIntermediate(1);
+			auto &child_vectors = StructVector::GetEntries(intermediate);
+			// fetch the validity state
+			// fetch the sub-column states
+			StorageIndex empty(0);
+			for (idx_t i = 0; i < sub_columns.size(); i++) {
+				sub_columns[i]->FetchRows(transaction, state, empty, &offset, *FlatVector::IncrementalSelectionVector(),
+				                          //begin Anybase changes
+				                          /*count=*/1, child_vectors[i], 0, fetch_current_update);
+				                          //end Anybase changes
+			}
+
+			//! FIXME: adjust UnshredVariantData so we can write the value in place directly.
+			Vector unshredded(variant_vec.GetType(), 1);
+			VariantUtils::UnshredVariantData(intermediate, unshredded, 1);
+			variant_vec.SetValue(0, unshredded.GetValue(0));
+		} else {
+			StorageIndex full_read(0);
+			sub_columns[0]->FetchRows(transaction, state, full_read, &offset, *FlatVector::IncrementalSelectionVector(),
+			                          //begin Anybase changes
+			                          /*count=*/1, variant_vec, 0, fetch_current_update);
+			                          //end Anybase changes
 		}
-		if (result_idx) {
-			intermediate.SetValue(0, intermediate.GetValue(result_idx));
+
+		if (!storage_index.IsPushdownExtract()) {
+			//! No extract required
+			D_ASSERT(result.GetType().id() == LogicalTypeId::VARIANT);
+			result.SetValue(result_idx, variant_vec.GetValue(0));
+			continue;
 		}
 
-		//! FIXME: adjust UnshredVariantData so we can write the value in place directly.
-		Vector unshredded(variant_vec.GetType(), 1);
-		VariantColumnData::UnshredVariantData(intermediate, unshredded, 1);
-		variant_vec.SetValue(0, unshredded.GetValue(0));
-	} else {
-		sub_columns[0]->FetchRow(transaction, state, storage_index, row_id, variant_vec, result_idx, fetch_current_update);
-		if (result_idx) {
-			variant_vec.SetValue(0, variant_vec.GetValue(result_idx));
+		Vector extracted_variant(variant_vec.GetType(), 1);
+		vector<VariantPathComponent> components;
+		reference<const StorageIndex> path_iter(storage_index.GetChildIndex(0));
+
+		while (true) {
+			auto &current = path_iter.get();
+			auto &field_name = current.GetFieldName();
+			components.emplace_back(field_name);
+			if (!current.HasChildren()) {
+				break;
+			}
+			path_iter = current.GetChildIndex(0);
 		}
-	}
+		VariantUtils::VariantExtract(variant_vec, components, extracted_variant, 1);
 
-	if (!storage_index.IsPushdownExtract()) {
-		//! No extract required
-		D_ASSERT(result.GetType().id() == LogicalTypeId::VARIANT);
-		result.SetValue(result_idx, variant_vec.GetValue(0));
-		return;
-	}
-
-	Vector extracted_variant(variant_vec.GetType(), 1);
-	vector<VariantPathComponent> components;
-	reference<const StorageIndex> path_iter(storage_index.GetChildIndex(0));
-
-	while (true) {
-		auto &current = path_iter.get();
-		auto &field_name = current.GetFieldName();
-		components.emplace_back(field_name);
-		if (!current.HasChildren()) {
-			break;
+		if (result.GetType().id() == LogicalTypeId::VARIANT) {
+			//! No cast required
+			result.SetValue(result_idx, extracted_variant.GetValue(0));
+			continue;
 		}
-		path_iter = current.GetChildIndex(0);
-	}
-	VariantUtils::VariantExtract(variant_vec, components, extracted_variant, 1);
 
-	if (result.GetType().id() == LogicalTypeId::VARIANT) {
-		//! No cast required
-		result.SetValue(result_idx, extracted_variant.GetValue(0));
-		return;
+		//! Need to perform the cast here as well
+		auto context = transaction.transaction->context.lock();
+		auto fetched_row = extracted_variant.GetValue(0).CastAs(*context, result.GetType());
+		result.SetValue(result_idx, fetched_row);
 	}
-
-	//! Need to perform the cast here as well
-	auto context = transaction.transaction->context.lock();
-	auto fetched_row = extracted_variant.GetValue(0).CastAs(*context, result.GetType());
-	result.SetValue(result_idx, fetched_row);
 }
 
 void VariantColumnData::VisitBlockIds(BlockIdVisitor &visitor) const {
@@ -577,7 +597,9 @@ public:
 
 	PersistentColumnData ToPersistentData() override {
 		PersistentColumnData data(original_column.type);
+		//begin Anybase changes
 		data.commit_version = original_column.commit_version_manager.GetVersion();
+		//end Anybase changes
 		if (child_states.size() == 2) {
 			//! Use the type of the column data we used to create the Checkpoint
 			//! This will either be a pointer to shredded_data[1] if we decided to shred
@@ -596,6 +618,42 @@ public:
 unique_ptr<ColumnCheckpointState> VariantColumnData::CreateCheckpointState(const RowGroup &row_group,
                                                                            PartialBlockManager &partial_block_manager) {
 	return make_uniq<VariantColumnCheckpointState>(row_group, *this, partial_block_manager);
+}
+
+static void AppendShredded(Vector &input, Vector &append_vector, idx_t count, VariantShreddedAppendInput &append_data) {
+	D_ASSERT(append_vector.GetType().id() == LogicalTypeId::STRUCT);
+	auto &child_vectors = StructVector::GetEntries(append_vector);
+	D_ASSERT(child_vectors.size() == 2);
+
+	//! Create the new column data for the shredded data
+	VariantColumnData::ShredVariantData(input, append_vector, count);
+	auto &unshredded_vector = child_vectors[0];
+	auto &shredded_vector = child_vectors[1];
+
+	auto &unshredded = append_data.unshredded;
+	auto &shredded = append_data.shredded;
+
+	auto &unshredded_append_state = append_data.unshredded_append_state;
+	auto &shredded_append_state = append_data.shredded_append_state;
+
+	unshredded.Append(unshredded_append_state, unshredded_vector, count);
+	shredded.Append(shredded_append_state, shredded_vector, count);
+}
+
+static void FinalizeShreddedAppend(VariantShreddedAppendInput &append_data) {
+	auto &unshredded_stats = append_data.unshredded_stats;
+	auto &shredded_stats = append_data.shredded_stats;
+
+	auto &unshredded = append_data.unshredded;
+	auto &shredded = append_data.shredded;
+
+	auto &unshredded_append_state = append_data.unshredded_append_state;
+	auto &shredded_append_state = append_data.shredded_append_state;
+
+	ColumnDataFinalizeAppendState unshredded_finalize_state(unshredded_stats);
+	unshredded.FinalizeAppend(unshredded_finalize_state, unshredded_append_state);
+	ColumnDataFinalizeAppendState shredded_finalize_state(shredded_stats);
+	shredded.FinalizeAppend(shredded_finalize_state, shredded_append_state);
 }
 
 vector<shared_ptr<ColumnData>> VariantColumnData::WriteShreddedData(const RowGroup &row_group,
@@ -646,11 +704,13 @@ vector<shared_ptr<ColumnData>> VariantColumnData::WriteShreddedData(const RowGro
 	for (idx_t scanned = 0; scanned < total_count; scanned += STANDARD_VECTOR_SIZE) {
 		scan_chunk.Reset();
 		auto to_scan = MinValue(total_count - scanned, static_cast<idx_t>(STANDARD_VECTOR_SIZE));
-		Scan(TransactionData::Committed(), vector_index++, scan_state, scan_vector, to_scan);
+		Scan(TransactionData::Unversioned(), vector_index++, scan_state, scan_vector, to_scan);
 		append_chunk.Reset();
 
 		AppendShredded(scan_vector, append_vector, to_scan, append_data);
 	}
+	FinalizeShreddedAppend(append_data);
+
 	stats = std::move(transformed_stats);
 	return ret;
 }
@@ -670,7 +730,7 @@ LogicalType VariantColumnData::GetShreddedType() {
 	for (idx_t scanned = 0; scanned < total_count; scanned += STANDARD_VECTOR_SIZE) {
 		scan_chunk.Reset();
 		auto to_scan = MinValue(total_count - scanned, static_cast<idx_t>(STANDARD_VECTOR_SIZE));
-		Scan(TransactionData::Committed(), vector_index++, scan_state, scan_vector, to_scan);
+		Scan(TransactionData::Unversioned(), vector_index++, scan_state, scan_vector, to_scan);
 		variant_stats.Update(scan_vector, to_scan);
 	}
 
@@ -706,9 +766,8 @@ unique_ptr<ColumnCheckpointState> VariantColumnData::Checkpoint(const RowGroup &
 
 	LogicalType shredded_type;
 	if (should_shred) {
-		if (config.options.force_variant_shredding.id() != LogicalTypeId::INVALID) {
-			shredded_type = config.options.force_variant_shredding;
-		} else {
+		shredded_type = config.GetForceVariantShredding();
+		if (shredded_type.id() == LogicalTypeId::INVALID) {
 			shredded_type = GetShreddedType();
 		}
 		D_ASSERT(shredded_type.id() == LogicalTypeId::STRUCT);
@@ -773,7 +832,9 @@ bool VariantColumnData::HasAnyChanges() const {
 
 PersistentColumnData VariantColumnData::Serialize() {
 	PersistentColumnData persistent_data(type);
+	//begin Anybase changes
 	persistent_data.commit_version = commit_version_manager.GetVersion();
+	//end Anybase changes
 	if (IsShredded()) {
 		// Set the extra data to indicate that this is shredded data
 		persistent_data.extra_data = make_uniq<VariantPersistentColumnData>(sub_columns[1]->type);
@@ -787,7 +848,9 @@ PersistentColumnData VariantColumnData::Serialize() {
 }
 
 void VariantColumnData::InitializeColumn(PersistentColumnData &column_data, BaseStatistics &target_stats) {
+	//begin Anybase changes
 	commit_version_manager.SetVersion(column_data.commit_version);
+	//end Anybase changes
 	validity->InitializeColumn(column_data.child_columns[0], target_stats);
 
 	if (column_data.child_columns.size() == 3) {
@@ -813,12 +876,13 @@ void VariantColumnData::InitializeColumn(PersistentColumnData &column_data, Base
 }
 
 void VariantColumnData::GetColumnSegmentInfo(const QueryContext &context, idx_t row_group_index, vector<idx_t> col_path,
-                                             vector<ColumnSegmentInfo> &result) {
+                                             vector<ColumnSegmentInfo> &result,
+                                             const ColumnSegmentInfoScanOptions &options) {
 	col_path.push_back(0);
-	validity->GetColumnSegmentInfo(context, row_group_index, col_path, result);
+	validity->GetColumnSegmentInfo(context, row_group_index, col_path, result, options);
 	for (idx_t i = 0; i < sub_columns.size(); i++) {
 		col_path.back() = i + 1;
-		sub_columns[i]->GetColumnSegmentInfo(context, row_group_index, col_path, result);
+		sub_columns[i]->GetColumnSegmentInfo(context, row_group_index, col_path, result, options);
 	}
 }
 

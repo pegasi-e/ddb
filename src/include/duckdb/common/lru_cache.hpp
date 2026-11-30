@@ -17,7 +17,6 @@
 #include "duckdb/common/shared_ptr.hpp"
 #include "duckdb/common/string.hpp"
 #include "duckdb/common/unordered_map.hpp"
-#include "duckdb/storage/buffer/buffer_pool_reservation.hpp"
 
 namespace duckdb {
 
@@ -66,14 +65,14 @@ public:
 		}
 
 		// Add new entry
-		lru_list.emplace_front(key);
+		lru_list.emplace_front(std::move(key));
 		Entry new_entry;
 		new_entry.value = std::move(value);
 		new_entry.lru_iterator = lru_list.begin();
 		new_entry.payload = std::move(payload);
 		new_entry.payload_weight = payload_weight;
 
-		entry_map[std::move(key)] = std::move(new_entry);
+		entry_map.emplace(std::cref(lru_list.front()), std::move(new_entry));
 		current_total_weight += payload_weight;
 	}
 
@@ -107,18 +106,26 @@ public:
 		current_total_weight = 0;
 	}
 
-	// Evict entries based on their access, until we've freed at least the target number of bytes or there's no entries
-	// in the cache. Return number of bytes freed.
-	idx_t EvictToReduceAtLeast(idx_t target_weight) {
-		idx_t freed = 0;
-		while (!lru_list.empty() && freed < target_weight) {
-			const auto &stale_key = lru_list.back();
-			auto stale_it = entry_map.find(stale_key);
-			D_ASSERT(stale_it != entry_map.end());
-			freed += stale_it->second.payload_weight;
-			DeleteImpl(stale_it);
+	//! Evict the least recently used entry. Return false if the cache is empty.
+	bool EvictLeastRecentlyUsed() {
+		if (lru_list.empty()) {
+			return false;
 		}
-		return freed;
+		auto stale_it = entry_map.find(lru_list.back());
+		D_ASSERT(stale_it != entry_map.end());
+		DeleteImpl(stale_it);
+		return true;
+	}
+
+	//! Evict entries until at least target_weight is removed or the cache is empty. Return the removed weight.
+	idx_t EvictToReduceAtLeast(idx_t target_weight) {
+		const auto initial_weight = current_total_weight;
+		while (initial_weight - current_total_weight < target_weight) {
+			if (!EvictLeastRecentlyUsed()) {
+				break;
+			}
+		}
+		return initial_weight - current_total_weight;
 	}
 
 	idx_t Capacity() const {
@@ -144,13 +151,27 @@ private:
 		idx_t payload_weight;
 	};
 
-	using EntryMap = unordered_map<Key, Entry, KeyHash, KeyEqual>;
+	using KeyConstReference = std::reference_wrapper<const Key>;
+
+	struct KeyReferenceHash {
+		size_t operator()(KeyConstReference key) const {
+			return KeyHash()(key.get());
+		}
+	};
+
+	struct KeyReferenceEqual {
+		bool operator()(KeyConstReference lhs, KeyConstReference rhs) const {
+			return KeyEqual()(lhs.get(), rhs.get());
+		}
+	};
+
+	using EntryMap = unordered_map<KeyConstReference, Entry, KeyReferenceHash, KeyReferenceEqual>;
 
 	void DeleteImpl(typename EntryMap::iterator iter) {
+		auto lru_iterator = iter->second.lru_iterator;
 		current_total_weight -= iter->second.payload_weight;
-		D_ASSERT(current_total_weight >= 0);
-		lru_list.erase(iter->second.lru_iterator);
 		entry_map.erase(iter);
+		lru_list.erase(lru_iterator);
 	}
 
 	void EvictIfNeeded(idx_t required_weight) {
@@ -159,14 +180,9 @@ private:
 		}
 
 		// Evict LRU entries until we have enough space
-		while (!lru_list.empty() && (current_total_weight + required_weight > max_total_weight)) {
-			const auto &stale_key = lru_list.back();
-			auto stale_it = entry_map.find(stale_key);
-			if (stale_it != entry_map.end()) {
-				DeleteImpl(stale_it);
-			} else {
-				// Should not happen, but be defensive
-				lru_list.pop_back();
+		while (current_total_weight + required_weight > max_total_weight) {
+			if (!EvictLeastRecentlyUsed()) {
+				break;
 			}
 		}
 	}

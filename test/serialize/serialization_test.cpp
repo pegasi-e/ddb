@@ -1,8 +1,14 @@
 #include "catch.hpp"
 
+#include "duckdb.hpp"
 #include "duckdb/common/serializer/binary_deserializer.hpp"
 #include "duckdb/common/serializer/binary_serializer.hpp"
 #include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/secret/secret.hpp"
+#include "duckdb/main/secret/secret_manager.hpp"
+#include "duckdb/parser/parser.hpp"
+#include "duckdb/storage/data_pointer.hpp"
 
 namespace duckdb {
 
@@ -260,6 +266,114 @@ TEST_CASE("Test deleted values", "[serialization]") {
 		REQUIRE(v2_out.p5->c1 == 2);
 		REQUIRE(v2_out.p5->c2 == "foo");
 	}
+}
+
+static DataPointer DeserializeDataPointer(MemoryStream &stream, const LogicalType &type) {
+	BinaryDeserializer deserializer(stream);
+	deserializer.Set<const LogicalType &>(type);
+	deserializer.Begin();
+	auto result = DataPointer::Deserialize(deserializer);
+	deserializer.End();
+	return result;
+}
+
+TEST_CASE("Test DataPointer byte size storage version compatibility", "[serialization]") {
+	Allocator allocator;
+	MemoryStream stream(allocator);
+	auto type = LogicalType::INTEGER;
+	DataPointer pointer(BaseStatistics::CreateUnknown(type));
+	pointer.tuple_count = 42;
+	pointer.block_pointer = BlockPointer(7, 11);
+	pointer.compression_type = CompressionType::COMPRESSION_UNCOMPRESSED;
+	pointer.byte_size = 1234;
+
+	SerializationOptions options;
+	options.storage_compatibility.storage_version = StorageVersion::V2_0_0;
+	BinarySerializer::Serialize(pointer, stream, options);
+	stream.Rewind();
+	auto current = DeserializeDataPointer(stream, type);
+	REQUIRE(current.byte_size == pointer.byte_size);
+
+	stream.Rewind();
+	options.storage_compatibility.storage_version = StorageVersion::V1_5_0;
+	BinarySerializer::Serialize(pointer, stream, options);
+	stream.Rewind();
+	auto legacy = DeserializeDataPointer(stream, type);
+	REQUIRE(!legacy.byte_size);
+}
+
+TEST_CASE("Test window expression type survives serialization", "[serialization]") {
+	auto parser = Parser::GetBuiltinParser();
+	auto expressions = parser.ParseExpressionList(
+	    "row_number() OVER (), lag(x, 1) OVER (ORDER BY x), sum(x) OVER (PARTITION BY y), first_value(x) OVER ()");
+	for (auto version : {StorageVersion::V1_5_0, StorageVersion::V2_0_0}) {
+		for (auto &expr : expressions) {
+			INFO(expr->ToString());
+			Allocator allocator;
+			MemoryStream stream(allocator);
+			SerializationOptions options;
+			options.storage_compatibility.storage_version = version;
+			BinarySerializer::Serialize(*expr, stream, options);
+			stream.Rewind();
+			auto copy = BinaryDeserializer::Deserialize<ParsedExpression>(stream);
+			REQUIRE(copy->GetExpressionType() == expr->GetExpressionType());
+		}
+	}
+}
+
+TEST_CASE("Test KeyValueSecret deserialization validates redact_keys", "[serialization]") {
+	for (bool valid : {true, false}) {
+		Allocator allocator;
+		MemoryStream stream(allocator);
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		auto map_type = LogicalType::MAP(LogicalType::VARCHAR, LogicalType::ANY);
+		serializer.WriteProperty(201, "secret_map", Value::MAP(ListType::GetChildType(map_type), vector<Value>()));
+		auto redact_keys = valid ? Value::LIST(LogicalType::VARCHAR, vector<Value>()) : Value::INTEGER(42);
+		serializer.WriteProperty(202, "redact_keys", redact_keys);
+		serializer.End();
+		stream.Rewind();
+
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		BaseSecret base({"s3://"}, Identifier("s3"), Identifier("config"), Identifier("name"));
+		if (valid) {
+			REQUIRE_NOTHROW(KeyValueSecret::Deserialize<KeyValueSecret>(deserializer, base));
+		} else {
+			REQUIRE_THROWS_AS(KeyValueSecret::Deserialize<KeyValueSecret>(deserializer, base), SerializationException);
+		}
+	}
+}
+
+TEST_CASE("Test refresh metadata redaction with legacy redaction lists", "[serialization][secrets]") {
+	DuckDB db(nullptr);
+	KeyValueSecret secret({"s3://"}, "s3", "config", "legacy_refresh");
+	secret.redact_keys = {"secret", "session_token"};
+	secret.secret_map["key_id"] = "visible-key";
+	auto refresh_info = Value::STRUCT({{"secret", "dummy-secret"}, {"session_token", "dummy-session-token"}});
+	secret.secret_map["REFRESH_INFO"] = refresh_info;
+
+	auto check_redaction = [&](const KeyValueSecret &value) {
+		auto redacted = value.ToString();
+		REQUIRE(StringUtil::Contains(redacted, "REFRESH_INFO=redacted"));
+		REQUIRE(StringUtil::Contains(redacted, "key_id=visible-key"));
+		REQUIRE_FALSE(StringUtil::Contains(redacted, "dummy-secret"));
+		REQUIRE_FALSE(StringUtil::Contains(redacted, "dummy-session-token"));
+		auto unredacted = value.ToString(SecretDisplayType::UNREDACTED);
+		REQUIRE(StringUtil::Contains(unredacted, refresh_info.ToString()));
+		REQUIRE(Value::NotDistinctFrom(value.TryGetValue("refresh_info"), refresh_info));
+	};
+	check_redaction(secret);
+
+	Allocator allocator;
+	MemoryStream stream(allocator);
+	BinarySerializer::Serialize(secret, stream);
+	stream.Rewind();
+	BinaryDeserializer deserializer(stream);
+	deserializer.Begin();
+	auto restored = SecretManager::Get(*db.instance).DeserializeSecret(deserializer);
+	deserializer.End();
+	check_redaction(restored->Cast<KeyValueSecret>());
 }
 
 } // namespace duckdb

@@ -1,3 +1,4 @@
+//begin Anybase changes
 #include "catch.hpp"
 #include "duckdb.hpp"
 #include "duckdb.h"
@@ -14,6 +15,11 @@
 #include "duckdb/storage/table/row_group_segment_tree.hpp"
 #include "duckdb/storage/table/update_segment.hpp"
 #include "test_helpers.hpp"
+
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/parser/parsed_data/create_schema_info.hpp"
 
 using namespace duckdb;
 
@@ -45,7 +51,8 @@ TEST_CASE("Anybase column version reads only load the root row group", "[anybase
 			columns.push_back(name.c_str());
 		}
 		idx_t table_version;
-		auto versions = con.context->GetColumnVersions("main", "versions", columns.data(), columns.size(), table_version);
+		auto versions =
+		    con.context->GetColumnVersions("main", "versions", columns.data(), columns.size(), table_version);
 		REQUIRE(table_version == 0);
 		REQUIRE(versions == duckdb::vector<idx_t>(columns.size(), 0));
 		REQUIRE_NO_FAIL(con.Query("INSERT INTO versions SELECT " + values + " FROM range(6144) t(i)"));
@@ -62,7 +69,13 @@ TEST_CASE("Anybase column version reads only load the root row group", "[anybase
 				auto lock = row_groups->Lock();
 				return row_groups->ReferenceLoadedSegmentsMutable(lock).size();
 			};
-			REQUIRE(loaded_count() == 0);
+			const auto initially_loaded = loaded_count();
+#ifdef DEBUG
+			// The 2.0 debug storage verifier eagerly visits every row group on open.
+			REQUIRE(initially_loaded == 3);
+#else
+			REQUIRE(initially_loaded == 0);
+#endif
 			if (batch) {
 				duckdb::vector<const char *> columns;
 				for (auto &name : names) {
@@ -83,7 +96,7 @@ TEST_CASE("Anybase column version reads only load the root row group", "[anybase
 			} else {
 				REQUIRE(con.context->GetColumnVersion("main", "versions", "c0") == 1);
 			}
-			REQUIRE(loaded_count() == 1);
+			REQUIRE(loaded_count() == std::max<idx_t>(initially_loaded, 1));
 			REQUIRE(row_groups->GetSegmentCount() == 3);
 		}
 		REQUIRE_NO_FAIL(con.Query("COMMIT"));
@@ -114,15 +127,15 @@ TEST_CASE("Anybase wide-table column versions advance once for mixed commits", "
 		REQUIRE_NO_FAIL(con.Query("CREATE TABLE versions(" + definition + ")"));
 		REQUIRE_NO_FAIL(con.Query("INSERT INTO versions SELECT " + values + " FROM range(8192) t(i)"));
 		REQUIRE_NO_FAIL(con.Query("UPDATE versions SET c1 = -1 WHERE c0 = 0"));
-		expected = con.context->GetColumnVersions("main", "versions", columns.data(), columns.size(),
-		                                         expected_table_version);
+		expected =
+		    con.context->GetColumnVersions("main", "versions", columns.data(), columns.size(), expected_table_version);
 		REQUIRE(expected_table_version == 2);
 		REQUIRE(expected[0] == 1);
 		REQUIRE(expected[1] == 2);
 		auto require_versions = [&]() {
 			idx_t table_version;
-			auto actual = con.context->GetColumnVersions("main", "versions", columns.data(), columns.size(),
-			                                            table_version);
+			auto actual =
+			    con.context->GetColumnVersions("main", "versions", columns.data(), columns.size(), table_version);
 			REQUIRE(table_version == expected_table_version);
 			REQUIRE(actual == expected);
 			for (idx_t i = 0; i < names.size(); i++) {
@@ -162,8 +175,7 @@ TEST_CASE("Anybase wide-table column versions advance once for mixed commits", "
 		DuckDB db(path);
 		Connection con(db);
 		idx_t table_version;
-		auto actual =
-		    con.context->GetColumnVersions("main", "versions", columns.data(), columns.size(), table_version);
+		auto actual = con.context->GetColumnVersions("main", "versions", columns.data(), columns.size(), table_version);
 		REQUIRE(table_version == expected_table_version);
 		REQUIRE(actual == expected);
 		REQUIRE_NO_FAIL(con.Query("INSERT INTO versions SELECT " + values + " FROM range(23000, 23010) t(i)"));
@@ -184,7 +196,7 @@ TEST_CASE("Anybase versions persist alongside 1.5 VARIANT metadata", "[anybase_s
 	const duckdb::vector<string> names = {"id", "text_value", "nested", "items", "fixed", "dynamic"};
 	{
 		DBConfig config;
-		config.options.serialization_compatibility = SerializationCompatibility::FromString("v1.5.0");
+		config.options.storage_compatibility = StorageCompatibility::FromString("v1.5.0");
 		DuckDB db(path, &config);
 		Connection con(db);
 		REQUIRE_NO_FAIL(con.Query("CREATE TABLE versions (id INTEGER, text_value VARCHAR, nested STRUCT(a INTEGER), "
@@ -244,8 +256,8 @@ TEST_CASE("Anybase merger preserves defaults and updates rows across row groups"
 		}
 		auto result = con.Query("SELECT id, val FROM target WHERE id IN (10,4097,7000) ORDER BY id");
 		REQUIRE_NO_FAIL(*result);
-		REQUIRE(CHECK_COLUMN(result, 0, {10,4097,7000}));
-		REQUIRE(CHECK_COLUMN(result, 1, {"updated-low","updated-high","inserted"}));
+		REQUIRE(CHECK_COLUMN(result, 0, {10, 4097, 7000}));
+		REQUIRE(CHECK_COLUMN(result, 1, {"updated-low", "updated-high", "inserted"}));
 		REQUIRE_NO_FAIL(con.Query("CHECKPOINT"));
 	}
 	{
@@ -316,14 +328,15 @@ TEST_CASE("Anybase CDC uses absolute positions for separate 1.5 row groups", "[a
 		anybase_cdc_values = nullptr;
 		std::sort(values.previous_updates.begin(), values.previous_updates.end());
 		std::sort(values.current_updates.begin(), values.current_updates.end());
-		REQUIRE(values.previous_updates == duckdb::vector<int64_t> {10,4097});
-		REQUIRE(values.current_updates == duckdb::vector<int64_t> {10010,14097});
+		REQUIRE(values.previous_updates == duckdb::vector<int64_t> {10, 4097});
+		REQUIRE(values.current_updates == duckdb::vector<int64_t> {10010, 14097});
 		REQUIRE(values.deleted_ids == duckdb::vector<int64_t> {4098});
 	}
 	DeleteDatabase(path);
 }
 
-TEST_CASE("String-memory fix handles repeated long VARCHAR and BLOB updates", "[anybase_storage][anybase_string_memory]") {
+TEST_CASE("String-memory fix handles repeated long VARCHAR and BLOB updates",
+          "[anybase_storage][anybase_string_memory]") {
 	auto path = TestCreatePath("anybase_string_updates_15.db");
 	DeleteDatabase(path);
 	{
@@ -333,9 +346,10 @@ TEST_CASE("String-memory fix handles repeated long VARCHAR and BLOB updates", "[
 		REQUIRE_NO_FAIL(con.Query("INSERT INTO strings SELECT i, repeat('original',100), repeat('binary',100)::BLOB "
 		                          "FROM range(100) t(i)"));
 		for (idx_t cycle = 0; cycle < 12; cycle++) {
-			REQUIRE_NO_FAIL(con.Query("UPDATE strings SET text_value = CASE WHEN id % 3 = 0 THEN NULL "
-			                          "ELSE repeat('changed-value',100) END, "
-			                          "binary_value = CASE WHEN id % 3 = 0 THEN NULL ELSE repeat('changed-blob',100)::BLOB END"));
+			REQUIRE_NO_FAIL(
+			    con.Query("UPDATE strings SET text_value = CASE WHEN id % 3 = 0 THEN NULL "
+			              "ELSE repeat('changed-value',100) END, "
+			              "binary_value = CASE WHEN id % 3 = 0 THEN NULL ELSE repeat('changed-blob',100)::BLOB END"));
 			REQUIRE_NO_FAIL(con.Query("CHECKPOINT"));
 			REQUIRE_NO_FAIL(con.Query("UPDATE strings SET text_value = repeat('restored',100), "
 			                          "binary_value = repeat('restored-binary',100)::BLOB"));
@@ -380,7 +394,8 @@ TEST_CASE("No-op long-string updates do not grow the update heap", "[anybase_sto
 					for (idx_t row = 0; row < 4; row++) {
 						update.SetValue(row, base.GetValue(row));
 					}
-					segment.Update(TransactionData(0, 0), storage, column_idx, update, ids, 4, base, 0);
+					segment.Update(TransactionData::Unversioned(), table.Cast<DuckTableEntry>(), column_idx, update,
+					               ids, 4, base, 0);
 				}
 				REQUIRE_FALSE(segment.HasUpdates());
 				REQUIRE(segment.GetStringHeap().AllocationSize() == initial_bytes);
@@ -388,3 +403,27 @@ TEST_CASE("No-op long-string updates do not grow the update heap", "[anybase_sto
 		}
 	});
 }
+
+TEST_CASE("Anybase versions coexist with upstream extension metadata", "[anybase_storage][serialization]") {
+	for (idx_t version : {idx_t(0), idx_t(42)}) {
+		CreateSchemaInfo info;
+		info.SetQualification(Identifier("catalog"), Identifier("schema"));
+		info.extension_name = Identifier("test_extension");
+		info.commit_version = version;
+		MemoryStream stream;
+		BinarySerializer serializer(stream);
+		serializer.Begin();
+		info.Serialize(serializer);
+		serializer.End();
+		stream.Rewind();
+		BinaryDeserializer deserializer(stream);
+		deserializer.Begin();
+		auto restored = CreateInfo::Deserialize(deserializer);
+		deserializer.End();
+		REQUIRE(restored->extension_name == "test_extension");
+		REQUIRE(restored->commit_version == version);
+		REQUIRE(restored->GetQualifiedName().Catalog() == "catalog");
+		REQUIRE(restored->GetQualifiedName().Schema() == "schema");
+	}
+}
+//end Anybase changes

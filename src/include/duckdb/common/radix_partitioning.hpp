@@ -51,8 +51,16 @@ public:
 		return (hash_t(1 << radix_bits) - 1) << Shift(radix_bits);
 	}
 
+	//! Apply the radix mask to a hash and return the partition index
+	static inline idx_t ApplyMask(const hash_t hash, idx_t radix_bits) {
+		D_ASSERT(radix_bits <= MAX_RADIX_BITS);
+		const auto result = (hash & Mask(radix_bits)) >> Shift(radix_bits);
+		D_ASSERT(result < NumberOfPartitions(radix_bits));
+		return result;
+	}
+
 	//! Select using a cutoff on the radix bits of the hash
-	static idx_t Select(Vector &hashes, const SelectionVector *sel, idx_t count, idx_t radix_bits,
+	static idx_t Select(const Vector &hashes, const SelectionVector *sel, idx_t count, idx_t radix_bits,
 	                    const ValidityMask &partition_mask, SelectionVector *true_sel, SelectionVector *false_sel);
 };
 
@@ -108,7 +116,7 @@ private:
 class RadixPartitionedTupleData : public PartitionedTupleData {
 public:
 	RadixPartitionedTupleData(BufferManager &buffer_manager, shared_ptr<TupleDataLayout> layout_ptr, MemoryTag tag,
-	                          idx_t radix_bits_p, idx_t hash_col_idx_p);
+	                          idx_t radix_bits_p, idx_t hash_col_idx_p, QueryContext context = QueryContext());
 	RadixPartitionedTupleData(RadixPartitionedTupleData &other);
 	~RadixPartitionedTupleData() override;
 
@@ -123,8 +131,6 @@ protected:
 	//===--------------------------------------------------------------------===//
 	// Radix Partitioning interface implementation
 	//===--------------------------------------------------------------------===//
-	void InitializeAppendStateInternal(PartitionedTupleDataAppendState &state,
-	                                   TupleDataPinProperties properties) const override;
 	void ComputePartitionIndices(PartitionedTupleDataAppendState &state, DataChunk &input,
 	                             const SelectionVector &append_sel, const idx_t append_count) override;
 	void ComputePartitionIndices(Vector &row_locations, idx_t count, Vector &partition_indices,

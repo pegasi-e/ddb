@@ -15,11 +15,14 @@ namespace duckdb {
 //! The AT clause specifies which version of a table to read
 class AtClause {
 public:
-	AtClause(string unit, unique_ptr<ParsedExpression> expr);
+	AtClause(Identifier unit, unique_ptr<ParsedExpression> expr);
 
 public:
-	const string &Unit() {
+	const Identifier &Unit() {
 		return unit;
+	}
+	const unique_ptr<ParsedExpression> &Expression() const {
+		return expr;
 	}
 	unique_ptr<ParsedExpression> &ExpressionMutable() {
 		return expr;
@@ -35,7 +38,7 @@ public:
 
 private:
 	//! The unit (e.g. TIMESTAMP or VERSION)
-	string unit;
+	Identifier unit;
 	//! The expression that determines which value of the unit we want to read
 	unique_ptr<ParsedExpression> expr;
 };

@@ -40,7 +40,6 @@ WHERE path = '{DATA_DIR}/csv/big_number.csv';
 ----
 CONNECTION	{DATA_DIR}/csv/big_number.csv	OPEN
 CONNECTION	{DATA_DIR}/csv/big_number.csv	READ
-CONNECTION	{DATA_DIR}/csv/big_number.csv	READ
 CONNECTION	{DATA_DIR}/csv/big_number.csv	CLOSE
 
 statement ok
@@ -73,7 +72,6 @@ FROM "{TEMP_DIR}/logging_csv_logs_normalized/duckdb_log_entries.csv"
 WHERE path = '{DATA_DIR}/csv/big_number.csv';
 ----
 1	{DATA_DIR}/csv/big_number.csv	OPEN
-1	{DATA_DIR}/csv/big_number.csv	READ
 1	{DATA_DIR}/csv/big_number.csv	READ
 1	{DATA_DIR}/csv/big_number.csv	CLOSE
 
@@ -149,12 +147,12 @@ CALL disable_logging();
 statement error
 CALL enable_logging(['FileSystem'], storage='stdout', storage_config={'bla': 'bla'});
 ----
-Invalid Input Error: Unrecognized log storage config option for storage: 'StdOutLogStorage': 'bla'
+Invalid Input Error: Unrecognized log sink config option for sink: 'StdOutLogSink': 'bla'
 
 statement error
 CALL enable_logging(['FileSystem'], storage='stdout', storage_config={'path': './file.csv'});
 ----
-Invalid Input Error: Unrecognized log storage config option for storage: 'StdOutLogStorage': 'path'
+Invalid Input Error: Unrecognized log sink config option for sink: 'StdOutLogSink': 'path'
 
 # Switching between normalized and denormalized logs will throw if the log is non-empty
 

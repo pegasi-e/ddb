@@ -30,6 +30,8 @@ public:
 	//! Returns the underlying arrow array
 	DUCKDB_API ArrowArray Finalize();
 	idx_t RowCount() const;
+	//! The bytes the appended rows occupy. Valid until Finalize hands the buffers to the array
+	DUCKDB_API idx_t ByteSize() const;
 	static void ReleaseArray(ArrowArray *array);
 	static ArrowArray *FinalizeChild(const LogicalType &type, unique_ptr<ArrowAppendData> append_data_p);
 	static unique_ptr<ArrowAppendData>
@@ -46,12 +48,13 @@ private:
 	idx_t row_count = 0;
 
 	ClientProperties options;
+//begin Anybase changes
 
-// start Anybase changes
 public:
 	//! Append a single column
-	DUCKDB_API void Append(DataChunk &input, idx_t arrayIndex, idx_t column_index, idx_t from, idx_t to, idx_t input_size);
-// end Anybase changes
+	DUCKDB_API void Append(DataChunk &input, idx_t arrayIndex, idx_t column_index, idx_t from, idx_t to,
+	                       idx_t input_size);
+//end Anybase changes
 };
 
 } // namespace duckdb

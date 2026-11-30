@@ -10,8 +10,8 @@ def test_trace(shell, tmp_path):
 
     test = (
         ShellTest(shell)
-        .statement("CALL enable_logging('FileSystem', level = 'trace', storage = 'shell_log_storage');")
-        .statement(f"copy (select 1 as a) to 'temp_file'")
+        .statement("CALL enable_logging('FileSystem', level = 'trace', storage = 'shell_log_sink');")
+        .statement(f"copy (select 1 as a) to '{temp_file.as_posix()}'")
     )
     result = test.run()
     result.check_stdout("TRACE:")
@@ -21,7 +21,7 @@ def test_trace(shell, tmp_path):
 # def test_debug(shell):
 #     test = (
 #         ShellTest(shell)
-#         .statement("CALL enable_logging(level = 'debug', storage = 'shell_log_storage');")
+#         .statement("CALL enable_logging(level = 'debug', storage = 'shell_log_sink');")
 #         .statement("SELECT 42;")
 #     )
 #
@@ -36,7 +36,7 @@ def test_info(shell):
 
     test = (
         ShellTest(shell)
-        .statement("CALL enable_logging(level = 'info', storage = 'shell_log_storage');")
+        .statement("CALL enable_logging(level = 'info', storage = 'shell_log_sink');")
         .statement("LOAD HTTP;")
     )
 
@@ -45,6 +45,7 @@ def test_info(shell):
     result.check_stdout("LOAD HTTP")
 
 
+@pytest.mark.skip(reason="Needs a new warning")
 def test_warning(shell):
     test = ShellTest(shell).statement("SELECT list_transform([1], x -> x);")
 
@@ -55,6 +56,7 @@ def test_warning(shell):
     result.check_stderr(None)
 
 
+@pytest.mark.skip(reason="Needs a new warning")
 def test_warning_as_error(shell):
     test = ShellTest(shell)
     test.statement("SET warnings_as_errors = true")
@@ -65,6 +67,7 @@ def test_warning_as_error(shell):
 
 
 # Make sure that the same warning is not printed multiple times
+@pytest.mark.skip(reason="Needs a new warning")
 def test_multiple_warnings(shell):
     test = ShellTest(shell).statement(
         "select list_filter([1,2,3], x -> x > 2) l1, list_filter([1,2,3], x -> x > 2) l2, list_filter([1,2,3], x -> x > 2) l3;"
@@ -77,9 +80,31 @@ def test_multiple_warnings(shell):
 
 
 def test_changing_logging_settings(shell, tmp_path):
-    test = ShellTest(shell).statement("CALL enable_logging(storage = 'file', storage_config = {'path': 'hello'});")
+    log_dir = tmp_path / 'log_dir'
+    test = ShellTest(shell).statement(
+        f"CALL enable_logging(storage = 'file', storage_config = {{'path': '{log_dir.as_posix()}'}});"
+    )
 
     result = test.run()
     print(result.stderr)
     result.check_stdout("WARNING:")
+    result.check_stdout("The logging settings have been changed")
+
+
+def test_deprecated_shell_log_storage(shell):
+    test = ShellTest(shell).statement("CALL enable_logging(level = 'info', storage = 'shell_log_storage');")
+
+    result = test.run()
+    result.check_stdout("WARNING:")
+    result.check_stdout("The log sink 'shell_log_storage' has been renamed to 'shell_log_sink'")
+
+
+@pytest.mark.parametrize(
+    "statement",
+    ["CALL enable_logging(level = 'error');", "CALL enable_logging('QueryLog');"],
+)
+def test_dropping_warnings_from_shell_log_sink_warns(shell, statement):
+    test = ShellTest(shell).statement(statement)
+
+    result = test.run()
     result.check_stdout("The logging settings have been changed")

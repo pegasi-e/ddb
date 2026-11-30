@@ -18,9 +18,13 @@
 #include "duckdb/parser/tableref/column_data_ref.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
+#include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/statement/merge_into_statement.hpp"
+#include "duckdb/parser/query_node/merge_query_node.hpp"
 #include "duckdb/parser/query_node/select_node.hpp"
 #include "duckdb/parser/expression/parameter_expression.hpp"
 #include "duckdb/parser/tableref/expressionlistref.hpp"
@@ -76,7 +80,7 @@ void BaseAppender::EndRow() {
 		throw InvalidInputException("Call to EndRow before all columns have been appended to!");
 	}
 	column = 0;
-	chunk.SetCardinality(chunk.size() + 1);
+	chunk.SetCardinalityUnsafe(chunk.size() + 1);
 	if (ShouldFlushChunk()) {
 		FlushChunk();
 	}
@@ -84,7 +88,7 @@ void BaseAppender::EndRow() {
 
 template <class SRC, class DST>
 void BaseAppender::AppendValueInternal(Vector &col, SRC input) {
-	FlatVector::GetData<DST>(col)[chunk.size()] = Cast::Operation<SRC, DST>(input);
+	FlatVector::GetDataMutable<DST>(col)[chunk.size()] = Cast::Operation<SRC, DST>(input);
 }
 
 template <class SRC, class DST>
@@ -96,7 +100,7 @@ void BaseAppender::AppendDecimalValueInternal(Vector &col, SRC input) {
 		auto width = DecimalType::GetWidth(type);
 		auto scale = DecimalType::GetScale(type);
 		CastParameters parameters;
-		auto &result = FlatVector::GetData<DST>(col)[chunk.size()];
+		auto &result = FlatVector::GetDataMutable<DST>(col)[chunk.size()];
 		TryCastToDecimal::Operation<SRC, DST>(input, result, parameters, width, scale);
 		return;
 	}
@@ -105,14 +109,14 @@ void BaseAppender::AppendDecimalValueInternal(Vector &col, SRC input) {
 		return;
 	}
 	default:
-		throw InternalException("Type not implemented for AppenderType");
+		InternalException::Throw("Type not implemented for AppenderType");
 	}
 }
 
 template <class T>
 void BaseAppender::AppendValueInternal(T input) {
 	if (column >= GetActiveTypes().size()) {
-		throw InvalidInputException("Too many appends for chunk!");
+		InvalidInputException::Throw("Too many appends for chunk!");
 	}
 	auto &col = chunk.data[column];
 	switch (col.GetType().id()) {
@@ -170,7 +174,7 @@ void BaseAppender::AppendValueInternal(T input) {
 			AppendDecimalValueInternal<T, hugeint_t>(col, input);
 			break;
 		default:
-			throw InternalException("Internal type not recognized for Decimal");
+			InternalException::Throw("Internal type not recognized for Decimal");
 		}
 		break;
 	case LogicalTypeId::DATE:
@@ -193,7 +197,8 @@ void BaseAppender::AppendValueInternal(T input) {
 		AppendValueInternal<T, interval_t>(col, input);
 		break;
 	case LogicalTypeId::VARCHAR:
-		FlatVector::GetData<string_t>(col)[chunk.size()] = StringCast::Operation<T>(input, col);
+		FlatVector::GetDataMutable<string_t>(col)[chunk.size()] =
+		    StringCast::Operation<T>(input, StringVector::GetStringHeap(col));
 		break;
 	default:
 		AppendValue(Value::CreateValue<T>(input));
@@ -304,26 +309,22 @@ void BaseAppender::Append(interval_t value) {
 template <>
 void BaseAppender::Append(Value value) { // NOLINT: template stuff
 	if (column >= chunk.ColumnCount()) {
-		throw InvalidInputException("Too many appends for chunk!");
+		InvalidInputException::Throw("Too many appends for chunk!");
 	}
 	AppendValue(value);
 }
 
 void duckdb::BaseAppender::Append(DataChunk &target, const Value &value, idx_t col, idx_t row) {
 	if (col >= target.ColumnCount()) {
-		throw InvalidInputException("Too many appends for chunk!");
+		InvalidInputException::Throw("Too many appends for chunk!");
 	}
-	if (row >= target.GetCapacity()) {
-		throw InvalidInputException("Too many rows for chunk!");
-	}
-
 	if (value.type() == target.GetTypes()[col]) {
-		target.SetValue(col, row, value);
+		target.data[col].SetValue(row, value);
 	} else {
-		Value new_value;
 		string error_msg;
-		if (value.DefaultTryCastAs(target.GetTypes()[col], new_value, &error_msg)) {
-			target.SetValue(col, row, new_value);
+		auto new_value = value.DefaultTryCastAs(target.GetTypes()[col], &error_msg);
+		if (new_value) {
+			target.data[col].SetValue(row, *new_value);
 		} else {
 			throw InvalidInputException("type mismatch in Append, expected %s, got %s for column %d",
 			                            target.GetTypes()[col], value.type(), col);
@@ -334,14 +335,14 @@ void duckdb::BaseAppender::Append(DataChunk &target, const Value &value, idx_t c
 template <>
 void BaseAppender::Append(std::nullptr_t value) {
 	if (column >= chunk.ColumnCount()) {
-		throw InvalidInputException("Too many appends for chunk!");
+		InvalidInputException::Throw("Too many appends for chunk!");
 	}
 	auto &col = chunk.data[column++];
 	FlatVector::SetNull(col, chunk.size(), true);
 }
 
 void BaseAppender::AppendValue(const Value &value) {
-	chunk.SetValue(column, chunk.size(), value);
+	chunk.data[column].SetValue(chunk.size(), value);
 	column++;
 }
 
@@ -367,8 +368,9 @@ void BaseAppender::AppendDataChunk(DataChunk &chunk_p) {
 	// We try to cast the chunk.
 	auto size = chunk_p.size();
 	DataChunk cast_chunk;
-	cast_chunk.Initialize(allocator, appender_types);
-	cast_chunk.SetCardinality(size);
+	// Chunks converted from Arrow can hold more than STANDARD_VECTOR_SIZE rows
+	cast_chunk.Initialize(allocator, appender_types, MaxValue<idx_t>(size, STANDARD_VECTOR_SIZE));
+	cast_chunk.SetChildCardinality(size);
 
 	for (idx_t i = 0; i < count; i++) {
 		if (chunk_p.data[i].GetType() == appender_types[i]) {
@@ -394,6 +396,7 @@ void BaseAppender::FlushChunk() {
 	if (chunk.size() == 0) {
 		return;
 	}
+	chunk.SetChildCardinality(chunk.size());
 	collection->Append(chunk);
 	chunk.Reset();
 	if (ShouldFlush()) {
@@ -412,7 +415,14 @@ void BaseAppender::Flush() {
 		return;
 	}
 
-	FlushInternal(*collection);
+	try {
+		FlushInternal(*collection);
+	} catch (...) {
+		// Reset so the destructor does not re-attempt flushing the same data,
+		// which would hit assertions in the storage layer if it is inconsistent.
+		collection->Reset();
+		throw;
+	}
 	collection->Reset();
 	column = 0;
 }
@@ -425,7 +435,7 @@ void BaseAppender::AppendDefault(DataChunk &chunk, idx_t col, idx_t row) {
 	throw NotImplementedException("AppendDefault is only supported when directly appending to a table");
 }
 
-void BaseAppender::AddColumn(const string &name) {
+void BaseAppender::AddColumn(const Identifier &name) {
 	throw NotImplementedException("AddColumn is only supported when directly appending to a table");
 }
 
@@ -433,8 +443,8 @@ void BaseAppender::ClearColumns() {
 	throw NotImplementedException("ClearColumns is only supported when directly appending to a table");
 }
 
-unique_ptr<TableRef> BaseAppender::GetColumnDataTableRef(ColumnDataCollection &collection, const string &table_name,
-                                                         const vector<string> &expected_names) {
+unique_ptr<TableRef> BaseAppender::GetColumnDataTableRef(ColumnDataCollection &collection, const Identifier &table_name,
+                                                         const vector<Identifier> &expected_names) {
 	auto column_data_ref = make_uniq<ColumnDataRef>(collection);
 	column_data_ref->alias = table_name.empty() ? "appended_data" : table_name;
 	;
@@ -445,23 +455,23 @@ unique_ptr<TableRef> BaseAppender::GetColumnDataTableRef(ColumnDataCollection &c
 CommonTableExpressionMap &GetCTEMap(SQLStatement &statement) {
 	switch (statement.type) {
 	case StatementType::INSERT_STATEMENT:
-		return statement.Cast<InsertStatement>().cte_map;
+		return statement.Cast<InsertStatement>().node->cte_map;
 	case StatementType::DELETE_STATEMENT:
-		return statement.Cast<DeleteStatement>().cte_map;
+		return statement.Cast<DeleteStatement>().node->cte_map;
 	case StatementType::UPDATE_STATEMENT:
-		return statement.Cast<UpdateStatement>().cte_map;
+		return statement.Cast<UpdateStatement>().node->cte_map;
 	case StatementType::MERGE_INTO_STATEMENT:
-		return statement.Cast<MergeIntoStatement>().cte_map;
+		return statement.Cast<MergeIntoStatement>().node->cte_map;
 	default:
 		throw InvalidInputException(
 		    "Unsupported statement type for appender: expected INSERT, DELETE, UPDATE or MERGE INTO");
 	}
 }
 
-unique_ptr<SQLStatement> BaseAppender::ParseStatement(unique_ptr<TableRef> table_ref, const string &query,
-                                                      const string &table_name) {
+unique_ptr<SQLStatement> BaseAppender::ParseStatement(ClientContext &context, unique_ptr<TableRef> table_ref,
+                                                      const string &query, const string &table_name) {
 	// Parse the query.
-	Parser parser;
+	Parser parser(context);
 	parser.ParseQuery(query);
 
 	// Must be a single statement.
@@ -480,13 +490,13 @@ unique_ptr<SQLStatement> BaseAppender::ParseStatement(unique_ptr<TableRef> table
 
 	// Create the CTE info.
 	auto cte_info = make_uniq<CommonTableExpressionInfo>();
-	cte_info->query = std::move(cte_select);
+	cte_info->query_node = std::move(cte_select->node);
 	cte_info->materialized = CTEMaterialize::CTE_MATERIALIZE_NEVER;
 
 	// Add the appender data as a CTE to the CTE map of the statement.
 	string alias = table_name.empty() ? "appended_data" : table_name;
 	auto &cte_map = GetCTEMap(*parser.statements[0]);
-	cte_map.map.insert(alias, std::move(cte_info));
+	cte_map.map.insert(Identifier(alias), std::move(cte_info));
 
 	return std::move(parser.statements[0]);
 }
@@ -494,8 +504,8 @@ unique_ptr<SQLStatement> BaseAppender::ParseStatement(unique_ptr<TableRef> table
 //===--------------------------------------------------------------------===//
 // Table Appender
 //===--------------------------------------------------------------------===//
-Appender::Appender(Connection &con, const string &database_name, const string &schema_name, const string &table_name,
-                   const idx_t flush_memory_threshold_p)
+Appender::Appender(Connection &con, const Identifier &database_name, const Identifier &schema_name,
+                   const Identifier &table_name, const idx_t flush_memory_threshold_p)
     : BaseAppender(Allocator::DefaultAllocator(), AppenderType::LOGICAL), context(con.context) {
 	flush_memory_threshold = (flush_memory_threshold_p == DConstants::INVALID_INDEX)
 	                             ? optional_idx::Invalid()
@@ -503,8 +513,8 @@ Appender::Appender(Connection &con, const string &database_name, const string &s
 
 	description = con.TableInfo(database_name, schema_name, table_name);
 	if (!description) {
-		throw CatalogException(
-		    StringUtil::Format("Table \"%s.%s.%s\" could not be found", database_name, schema_name, table_name));
+		throw CatalogException(StringUtil::Format("Table '%s.%s.%s' could not be found", SQLIdentifier(database_name),
+		                                          SQLIdentifier(schema_name), SQLIdentifier(table_name)));
 	}
 	if (description->readonly) {
 		throw InvalidInputException("Cannot append to a readonly database.");
@@ -556,38 +566,38 @@ Appender::Appender(Connection &con, const string &database_name, const string &s
 	collection = make_uniq<ColumnDataCollection>(allocator, GetActiveTypes());
 }
 
-Appender::Appender(Connection &con, const string &schema_name, const string &table_name,
+Appender::Appender(Connection &con, const Identifier &schema_name, const Identifier &table_name,
                    const idx_t flush_memory_threshold_p)
-    : Appender(con, INVALID_CATALOG, schema_name, table_name, flush_memory_threshold_p) {
+    : Appender(con, Identifier::InvalidCatalog(), schema_name, table_name, flush_memory_threshold_p) {
 }
 
-Appender::Appender(Connection &con, const string &table_name, const idx_t flush_memory_threshold_p)
-    : Appender(con, INVALID_CATALOG, DEFAULT_SCHEMA, table_name, flush_memory_threshold_p) {
+Appender::Appender(Connection &con, const Identifier &table_name, const idx_t flush_memory_threshold_p)
+    : Appender(con, Identifier::InvalidCatalog(), Identifier::DefaultSchema(), table_name, flush_memory_threshold_p) {
 }
 
 Appender::~Appender() {
 	Destructor();
 }
 
-vector<string> Appender::GetExpectedNames() {
-	vector<string> expected_names;
+vector<Identifier> Appender::GetExpectedNames() {
+	vector<Identifier> expected_names;
 	for (idx_t i = 0; i < column_ids.size(); i++) {
 		auto &col_name = description->columns[column_ids[i].index].Name();
-		expected_names.push_back(col_name);
+		expected_names.emplace_back(col_name);
 	}
 	return expected_names;
 }
 
-string Appender::ConstructQuery(TableDescription &description_p, const string &table_name,
-                                const vector<string> &expected_names) {
+string Appender::ConstructQuery(TableDescription &description_p, const Identifier &table_name,
+                                const vector<Identifier> &expected_names) {
 	string query = "INSERT INTO ";
-	if (!description_p.database.empty()) {
-		query += StringUtil::Format("%s.", SQLIdentifier(description_p.database));
+	if (!description_p.qualified_name.Catalog().empty()) {
+		query += StringUtil::Format("%s.", SQLIdentifier(description_p.qualified_name.Catalog()));
 	}
-	if (!description_p.schema.empty()) {
-		query += StringUtil::Format("%s.", SQLIdentifier(description_p.schema));
+	if (!description_p.qualified_name.Schema().empty()) {
+		query += StringUtil::Format("%s.", SQLIdentifier(description_p.qualified_name.Schema()));
 	}
-	query += StringUtil::Format("%s", SQLIdentifier(description_p.table));
+	query += StringUtil::Format("%s", SQLIdentifier(description_p.qualified_name.Name()));
 	if (!expected_names.empty()) {
 		query += "(";
 		for (idx_t i = 0; i < expected_names.size(); i++) {
@@ -609,12 +619,12 @@ void Appender::FlushInternal(ColumnDataCollection &collection) {
 		throw InvalidInputException("Appender: Attempting to flush data to a closed connection");
 	}
 
-	string table_name = "__duckdb_internal_appended_data";
+	Identifier table_name("__duckdb_internal_appended_data");
 	auto expected_names = GetExpectedNames();
 	auto query = ConstructQuery(*description, table_name, expected_names);
 
 	auto table_ref = GetColumnDataTableRef(collection, table_name, expected_names);
-	auto stmt = ParseStatement(std::move(table_ref), query, table_name);
+	auto stmt = ParseStatement(*context_ref, std::move(table_ref), query, table_name.GetIdentifierName());
 	context_ref->Append(std::move(stmt));
 }
 
@@ -642,12 +652,12 @@ Value Appender::GetDefaultValue(idx_t column) {
 	if (it == default_values.end()) {
 		auto &name = description->columns[index].Name();
 		throw NotImplementedException(
-		    "AppendDefault is not supported for column \"%s\": not a foldable default expressions.", name);
+		    "AppendDefault is not supported for column %s: not a foldable default expressions.", name);
 	}
 	return it->second;
 }
 
-void Appender::AddColumn(const string &name) {
+void Appender::AddColumn(const Identifier &name) {
 	Flush();
 
 	auto exists = false;
@@ -694,8 +704,8 @@ void Appender::ClearColumns() {
 //===--------------------------------------------------------------------===//
 // Query Appender
 //===--------------------------------------------------------------------===//
-QueryAppender::QueryAppender(Connection &con, string query_p, vector<LogicalType> types_p, vector<string> names_p,
-                             string table_name_p, const idx_t flush_memory_threshold_p)
+QueryAppender::QueryAppender(Connection &con, string query_p, vector<LogicalType> types_p, vector<Identifier> names_p,
+                             Identifier table_name_p, const idx_t flush_memory_threshold_p)
     : BaseAppender(Allocator::DefaultAllocator(), AppenderType::LOGICAL), context(con.context),
       query(std::move(query_p)), names(std::move(names_p)), table_name(std::move(table_name_p)) {
 	types = std::move(types_p);
@@ -715,7 +725,7 @@ void QueryAppender::FlushInternal(ColumnDataCollection &collection) {
 		throw InvalidInputException("Attempting to flush query appender data on a closed connection");
 	}
 	auto table_ref = GetColumnDataTableRef(collection, table_name, names);
-	auto parsed_statement = ParseStatement(std::move(table_ref), query, table_name);
+	auto parsed_statement = ParseStatement(*context_ref, std::move(table_ref), query, table_name.GetIdentifierName());
 	context_ref->Append(std::move(parsed_statement));
 }
 
@@ -738,7 +748,7 @@ InternalAppender::~InternalAppender() {
 void InternalAppender::FlushInternal(ColumnDataCollection &collection) {
 	auto binder = Binder::CreateBinder(context);
 	auto bound_constraints = binder->BindConstraints(table);
-	table.GetStorage().LocalAppend(table, context, collection, bound_constraints, nullptr);
+	table.GetStorage().LocalAppend(table.Cast<DuckTableEntry>(), context, collection, bound_constraints, nullptr);
 }
 
 void BaseAppender::Close() {
@@ -780,17 +790,16 @@ bool BaseAppender::ShouldFlush() const {
 
 	return (collection->AllocationSize() >= flush_memory_threshold.GetIndex());
 }
-// Start Anybase changes
+//begin Anybase changes
 Merger::Merger(Connection &con, const string &database_name, const string &schema_name, const string &table_name)
-		: Appender(con, database_name, schema_name, table_name) {
+    : Appender(con, Identifier(database_name), Identifier(schema_name), Identifier(table_name)) {
 }
 
 Merger::Merger(Connection &con, const string &schema_name, const string &table_name)
-		: Merger(con, INVALID_CATALOG, schema_name, table_name) {
+    : Merger(con, INVALID_CATALOG, schema_name, table_name) {
 }
 
-Merger::Merger(Connection &con, const string &table_name)
-		: Merger(con, DEFAULT_SCHEMA, table_name) {
+Merger::Merger(Connection &con, const string &table_name) : Merger(con, DEFAULT_SCHEMA, table_name) {
 }
 
 void Merger::FlushInternal(ColumnDataCollection &collection) {
@@ -801,9 +810,9 @@ void Merger::FlushInternal(ColumnDataCollection &collection) {
 	context_ref->Merge(*description, collection, column_ids);
 }
 
-	Merger::~Merger() {
+Merger::~Merger() {
 	Destructor();
 }
-// End Anybase changes
+//end Anybase changes
 
 } // namespace duckdb

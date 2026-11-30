@@ -8,31 +8,22 @@
 #pragma once
 
 #include "duckdb/optimizer/join_order/join_node.hpp"
-#include "duckdb/common/enums/join_type.hpp"
 #include "duckdb/optimizer/join_order/cardinality_estimator.hpp"
 
 namespace duckdb {
 
-class QueryGraphManager;
-
 class CostModel {
 public:
-	explicit CostModel(QueryGraphManager &query_graph_manager);
-
-private:
-	//! query graph storing relation manager information
-	QueryGraphManager &query_graph_manager;
+	explicit CostModel(CardinalityEstimator &cardinality_estimator);
 
 public:
-	void InitCostModel();
-
-	//! Compute cost of a join relation set
-	double ComputeCost(DPJoinNode &left, DPJoinNode &right);
-
-	//! Cardinality Estimator used to calculate cost
-	CardinalityEstimator cardinality_estimator;
+	//! Compute work for the selected operator and its estimated output.
+	double ComputeCost(const DPJoinNode &left, const DPJoinNode &right, optional_ptr<JoinOrderOperator> join_operator,
+	                   double output_rows);
+	CardinalityEstimator &GetCardinalityEstimator();
 
 private:
+	CardinalityEstimator &cardinality_estimator;
 };
 
 } // namespace duckdb

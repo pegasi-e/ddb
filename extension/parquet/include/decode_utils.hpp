@@ -8,7 +8,7 @@
 
 #pragma once
 
-#include "duckdb/common/fast_mem.hpp"
+#include "duckdb/common/helper.hpp"
 #include "duckdb/common/bitpacking.hpp"
 #include "resizable_buffer.hpp"
 
@@ -42,7 +42,8 @@ public:
 			                  width, sizeof(T) * BITPACK_DLEN);
 		}
 		const auto mask = BITPACK_MASKS[width];
-		src.available(count * width / BITPACK_DLEN); // check if buffer has enough space available once
+		// check once that every byte touched from the current bit position is available
+		src.available((bitpack_pos + count * width + BITPACK_DLEN - 1) / BITPACK_DLEN);
 		if (bitpack_pos == 0 && count >= BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE) {
 			idx_t remainder = count % BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE;
 			idx_t aligned_count = count - remainder;
@@ -66,20 +67,21 @@ public:
 
 	static void Skip(ByteBuffer &src, bitpacking_width_t &bitpack_pos, idx_t count, const bitpacking_width_t width) {
 		CheckWidth(width);
-		src.available(count * width / BITPACK_DLEN); // check if buffer has enough space available once
+		// check once that every byte touched from the current bit position is available
+		src.available((bitpack_pos + count * width + BITPACK_DLEN - 1) / BITPACK_DLEN);
 		if (bitpack_pos == 0 && count >= BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE) {
 			idx_t remainder = count % BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE;
 			idx_t aligned_count = count - remainder;
 			SkipAligned(src, aligned_count, width);
 			count = remainder;
 		}
-		// FIXME: we should be able to just do this in one go instead of having this loop
-		for (idx_t i = 0; i < count; i++) {
-			bitpack_pos += width;
-			while (bitpack_pos > BITPACK_DLEN) {
-				src.unsafe_inc(1);
-				bitpack_pos -= BITPACK_DLEN;
-			}
+		const idx_t total_bits = bitpack_pos + count * width;
+		if (total_bits <= BITPACK_DLEN) {
+			bitpack_pos = UnsafeNumericCast<bitpacking_width_t>(total_bits);
+		} else {
+			const idx_t bytes_to_advance = (total_bits - 1) / BITPACK_DLEN;
+			src.unsafe_inc(bytes_to_advance);
+			bitpack_pos = UnsafeNumericCast<bitpacking_width_t>(total_bits - bytes_to_advance * BITPACK_DLEN);
 		}
 	}
 
@@ -113,7 +115,7 @@ public:
 			T aligned_data[BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE];
 
 			// Copy over to aligned buffer
-			FastMemcpy(aligned_data, src.ptr, next_read);
+			memcpy(aligned_data, src.ptr, next_read);
 
 			// Unpack
 			BitpackingPrimitives::UnPackBlock<T>(data_ptr_cast(dst), data_ptr_cast(aligned_data), width, true);

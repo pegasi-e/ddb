@@ -39,10 +39,10 @@ struct ArrowUUIDConverter {
 	template <class SRC>
 	static void WriteData(data_ptr_t target, SRC input) {
 		UUID::ToString(input, char_ptr_cast(target));
+	//begin Anybase changes
 	}
 };
 
-// start Anybase changes
 struct ArrowUUIDBinaryConverter {
 	template <class SRC>
 	static idx_t GetLength(SRC input) {
@@ -52,9 +52,9 @@ struct ArrowUUIDBinaryConverter {
 	template <class SRC>
 	static void WriteData(data_ptr_t target, SRC input) {
 		BaseUUID::ToBlob(input, target);
+	//end Anybase changes
 	}
 };
-// end Anybase chagnes
 
 template <class SRC = string_t, class OP = ArrowVarcharConverter, class BUFTYPE = int64_t>
 struct ArrowVarcharData {
@@ -64,10 +64,11 @@ struct ArrowVarcharData {
 	}
 
 	template <bool LARGE_STRING>
-	static void AppendTemplated(ArrowAppendData &append_data, Vector &input, idx_t from, idx_t to, idx_t input_size) {
+	static void AppendTemplated(ArrowAppendData &append_data, const Vector &input, idx_t from, idx_t to,
+	                            idx_t input_size) {
 		idx_t size = to - from;
 		UnifiedVectorFormat format;
-		input.ToUnifiedFormat(input_size, format);
+		input.ToUnifiedFormat(format);
 		auto &main_buffer = append_data.GetMainBuffer();
 		auto &validity_buffer = append_data.GetValidityBuffer();
 		auto &aux_buffer = append_data.GetAuxBuffer();
@@ -124,7 +125,7 @@ struct ArrowVarcharData {
 		append_data.row_count += size;
 	}
 
-	static void Append(ArrowAppendData &append_data, Vector &input, idx_t from, idx_t to, idx_t input_size) {
+	static void Append(ArrowAppendData &append_data, const Vector &input, idx_t from, idx_t to, idx_t input_size) {
 		if (append_data.options.arrow_offset_size == ArrowOffsetSize::REGULAR) {
 			// Check if the offset exceeds the max supported value
 			AppendTemplated<false>(append_data, input, from, to, input_size);
@@ -147,10 +148,10 @@ struct ArrowVarcharToStringViewData {
 		result.GetBufferSizeBuffer().reserve(sizeof(int64_t));
 	}
 
-	static void Append(ArrowAppendData &append_data, Vector &input, idx_t from, idx_t to, idx_t input_size) {
+	static void Append(ArrowAppendData &append_data, const Vector &input, idx_t from, idx_t to, idx_t input_size) {
 		idx_t size = to - from;
 		UnifiedVectorFormat format;
-		input.ToUnifiedFormat(input_size, format);
+		input.ToUnifiedFormat(format);
 		auto &main_buffer = append_data.GetMainBuffer();
 		auto &validity_buffer = append_data.GetValidityBuffer();
 		auto &aux_buffer = append_data.GetAuxBuffer();

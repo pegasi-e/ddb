@@ -65,6 +65,10 @@ public:
 	virtual bool IsDuckTransaction() const {
 		return false;
 	}
+	//! What this transaction sees. A transaction without MVCC state of its own sees everything.
+	virtual SnapshotView GetSnapshotView() const {
+		return SnapshotView(transaction_t(-1), VisibilityBound::IncludingUncommitted());
+	}
 
 public:
 	template <class TARGET>
@@ -80,7 +84,7 @@ public:
 
 private:
 	bool is_read_only;
-// start Anybase changes
+	//begin Anybase changes
 	unordered_map<string, unordered_set<idx_t>> involved_columns;
 	mutable std::mutex mu_;
 
@@ -91,14 +95,14 @@ public:
 
 	void AddInvolvedColumn(const string &table_name, std::unordered_set<idx_t> &column_indices) {
 		std::lock_guard<std::mutex> lock(mu_);
-		auto& dest = involved_columns[table_name];
+		auto &dest = involved_columns[table_name];
 		dest.insert(column_indices.begin(), column_indices.end());
 	}
 
 	std::vector<idx_t> GetInvolvedColumns(const string &table_name) {
 		std::lock_guard<std::mutex> lock(mu_);
 		if (involved_columns.find(table_name) != involved_columns.end()) {
-			auto& dest = involved_columns[table_name];
+			auto &dest = involved_columns[table_name];
 			return std::vector<idx_t>(dest.begin(), dest.end());
 		}
 
@@ -110,7 +114,7 @@ public:
 		return involved_columns.find(table_name) != involved_columns.end();
 	}
 
-// end Anybase changes
+	//end Anybase changes
 };
 
 } // namespace duckdb

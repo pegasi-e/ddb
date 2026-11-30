@@ -57,9 +57,11 @@ enum linenoiseTerminalColorMode {
 typedef void(linenoiseCompletionCallback)(const char *, linenoiseCompletions *);
 typedef char *(linenoiseHintsCallback)(const char *, int *color, int *bold);
 typedef void(linenoiseFreeHintsCallback)(void *);
+typedef char *(linenoiseFormatCallback)(const char *);
 void linenoiseSetCompletionCallback(linenoiseCompletionCallback *);
 void linenoiseSetHintsCallback(linenoiseHintsCallback *);
 void linenoiseSetFreeHintsCallback(linenoiseFreeHintsCallback *);
+void linenoiseSetFormatCallback(linenoiseFormatCallback *);
 void linenoiseAddCompletion(linenoiseCompletions *, const char *line, const char *completion, size_t nCompletion,
                             size_t completion_start, const char *completion_type, size_t score, char extra_char);
 
@@ -77,7 +79,7 @@ size_t linenoiseComputeRenderWidth(const char *buf, size_t len);
 int linenoiseGetRenderPosition(const char *buf, size_t len, int max_width, int *n);
 void linenoiseSetPrompt(const char *continuation, const char *continuationSelected, const char *scrollUp,
                         const char *scrollDown);
-int linenoiseGetTerminalColorMode();
+int linenoiseGetTerminalColorMode(int allow_probe);
 
 #ifdef __cplusplus
 }

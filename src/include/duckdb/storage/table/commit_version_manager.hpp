@@ -1,12 +1,12 @@
+//begin Anybase changes
 //===----------------------------------------------------------------------===//
-//                         DuckDB
+//                          DuckDB
 //
-// duckdb/storage/table/commit_version_manager.hpp
+//  duckdb/storage/table/commit_version_manager.hpp
 //
 //
 //===----------------------------------------------------------------------===//
 
-// Start Anybase changes
 #pragma once
 
 #include "duckdb/common/common.hpp"
@@ -83,4 +83,4 @@ private:
 	CommitHLC hlc;
 };
 } // namespace duckdb
-// End Anybase changes
+//end Anybase changes

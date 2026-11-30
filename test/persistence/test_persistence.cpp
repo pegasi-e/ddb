@@ -8,7 +8,6 @@
 #include <unistd.h>
 
 using namespace duckdb;
-using namespace std;
 
 TEST_CASE("Test transactional integrity when facing process aborts", "[persistence][.]") {
 	duckdb::unique_ptr<FileSystem> fs = FileSystem::CreateLocal();
@@ -63,13 +62,13 @@ TEST_CASE("Test transactional integrity when facing process aborts", "[persisten
 		Connection con(*db);
 		auto res = con.Query("SELECT COUNT(*) FROM a");
 		// there may be an off-by-one if we kill exactly between query and count increment
-		REQUIRE(std::abs((int64_t)(res->GetValue(0, 0).GetValue<int64_t>() - *count)) < 2);
+		REQUIRE(std::abs((int64_t)(res->Collection().GetValue(0, 0).GetValue<int64_t>() - *count)) < 2);
 	} else {
 		FAIL();
 	}
 }
+//begin Anybase changes
 
-// start Anybase changes
 // TEST_CASE("Test snapshot api on persistent db", "[persistence][.]") {
 // 	duckdb::unique_ptr<FileSystem> fs = FileSystem::CreateLocal();
 // 	string db_folder_parent = TestCreatePath("llstorage");
@@ -97,4 +96,4 @@ TEST_CASE("Test transactional integrity when facing process aborts", "[persisten
 // 		REQUIRE(snapshot.length() != 0);
 // 	}
 // }
-// end Anybase changes
+//end Anybase changes

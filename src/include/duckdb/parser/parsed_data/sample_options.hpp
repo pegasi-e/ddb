@@ -33,6 +33,7 @@ public:
 	SampleMethod method;
 	optional_idx seed = optional_idx::Invalid();
 	bool repeatable;
+	double sample_rate = -1.0;
 
 	unique_ptr<SampleOptions> Copy();
 	void SetSeed(idx_t new_seed);
@@ -40,6 +41,8 @@ public:
 	void Serialize(Serializer &serializer) const;
 	static unique_ptr<SampleOptions> Deserialize(Deserializer &deserializer);
 	int64_t GetSeed() const;
+	//! Throws if the sample size is not a valid percentage or row count
+	void Verify() const;
 };
 
 } // namespace duckdb

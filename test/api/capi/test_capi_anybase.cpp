@@ -1,9 +1,10 @@
+//begin Anybase changes
 #include "capi_tester.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/main/client_context.hpp"
-#include "duckdb/main/pending_query_result.hpp"
-#include "duckdb/main/stream_query_result.hpp"
+#include "duckdb/main/query_result.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb.h"
 #include "duckdb/common/file_system.hpp"
@@ -16,10 +17,8 @@
 #include <atomic>
 #include <fstream>
 #include <thread>
-// Start Anybase changes
 #include "duckdb/common/local_file_system.hpp"
 #include "duckdb/common/virtual_file_system.hpp"
-// End Anybase changes
 
 using namespace duckdb;
 using namespace std;
@@ -36,7 +35,6 @@ static void RequireCommitHLC(duckdb_connection connection, CommitHLC expected) {
 	REQUIRE(actual.sequence == expected.sequence);
 }
 
-// Start Anybase changes
 namespace {
 struct CommitHLCCDCEvent {
 	cdc_event_type type;
@@ -47,10 +45,11 @@ struct CommitHLCCDCEvent {
 mutex commit_hlc_cdc_lock;
 duckdb::vector<CommitHLCCDCEvent> commit_hlc_cdc_events;
 
-void CaptureCommitHLCCDC(cdc_event_type type, const char *transaction_id, const char *commit_hlc, idx_t, idx_t, idx_t *, const char *,
-                        const char **, idx_t *, duckdb_data_chunk values, duckdb_data_chunk previous_values) {
+void CaptureCommitHLCCDC(cdc_event_type type, const char *transaction_id, const char *commit_hlc, idx_t, idx_t, idx_t *,
+                         const char *, const char **, idx_t *, duckdb_data_chunk values,
+                         duckdb_data_chunk previous_values) {
 	{
-		lock_guard<mutex> lock(commit_hlc_cdc_lock);
+		std::lock_guard<mutex> lock(commit_hlc_cdc_lock);
 		commit_hlc_cdc_events.push_back({type, transaction_id ? transaction_id : "", commit_hlc ? commit_hlc : ""});
 	}
 	if (values) {
@@ -140,9 +139,7 @@ TEST_CASE("CDC events carry the transaction ID and commit HLC", "[capi][commit_h
 	}
 	commit_hlc_cdc_events.clear();
 }
-// End Anybase changes
 
-// Start Anybase changes
 static CommitHLC CommitWithHLC(duckdb_connection connection, bool expected_hlc = true) {
 	CommitHLC hlc;
 	bool has_hlc = !expected_hlc;
@@ -222,9 +219,9 @@ TEST_CASE("C API commit handles empty transactions and invalid calls", "[capi][c
 		uint64_t sequence = 99;
 		bool has_hlc = true;
 		char *error = nullptr;
-		auto state = duckdb_commit_transaction(con, null_timestamp ? nullptr : &timestamp,
-		                                      null_sequence ? nullptr : &sequence, null_flag ? nullptr : &has_hlc,
-		                                      &error);
+		auto state =
+		    duckdb_commit_transaction(con, null_timestamp ? nullptr : &timestamp, null_sequence ? nullptr : &sequence,
+		                              null_flag ? nullptr : &has_hlc, &error);
 		string message = error ? error : "";
 		duckdb_free(error);
 		REQUIRE(state == DuckDBError);
@@ -272,85 +269,70 @@ TEST_CASE("C API commit handles empty transactions and invalid calls", "[capi][c
 	REQUIRE(ReadCommitHLC(tester.connection).sequence == UINT64_MAX);
 }
 
-TEST_CASE("C API commit cleans up outstanding results like SQL COMMIT", "[capi][commit_hlc]") {
-	bool streaming = false;
-	SECTION("Unexecuted pending select") {
-	}
-	SECTION("Partially consumed streaming select") {
-		streaming = true;
-	}
-	for (bool sql_commit : {false, true}) {
-		INFO("SQL COMMIT: " << sql_commit);
-		CAPITester tester;
-		REQUIRE(tester.OpenDatabase(nullptr));
-		auto &con = *reinterpret_cast<Connection *>(tester.connection);
-		REQUIRE_NO_FAIL(tester.Query("CREATE TABLE commit_cleanup(i BIGINT)"));
-		auto before = ReadCommitHLC(tester.connection);
-		REQUIRE_NO_FAIL(tester.Query("BEGIN"));
-		REQUIRE_NO_FAIL(tester.Query("INSERT INTO commit_cleanup VALUES (42)"));
-		duckdb::unique_ptr<PendingQueryResult> pending;
-		duckdb::unique_ptr<QueryResult> stream;
-		if (streaming) {
-			stream = con.SendQuery("SELECT * FROM range(100000)");
-			REQUIRE_NO_FAIL(*stream);
-			REQUIRE(stream->type == QueryResultType::STREAM_RESULT);
-			auto chunk = stream->Fetch();
-			REQUIRE(chunk);
-			REQUIRE(chunk->size() > 0);
-			REQUIRE(stream->Cast<StreamQueryResult>().IsOpen());
-		} else {
-			pending = con.PendingQuery("SELECT sum(i) FROM range(100000) t(i)");
-			REQUIRE_FALSE(pending->HasError());
+TEST_CASE("C API commit refuses outstanding results like SQL COMMIT", "[capi][commit_hlc]") {
+	for (bool streaming : {false, true}) {
+		for (bool sql_commit : {false, true}) {
+			CAPITester tester;
+			REQUIRE(tester.OpenDatabase(nullptr));
+			auto &con = *reinterpret_cast<Connection *>(tester.connection);
+			REQUIRE_NO_FAIL(tester.Query("CREATE TABLE commit_cleanup(i BIGINT)"));
+			auto before = ReadCommitHLC(tester.connection);
+			REQUIRE_NO_FAIL(tester.Query("BEGIN"));
+			REQUIRE_NO_FAIL(tester.Query("INSERT INTO commit_cleanup VALUES (42)"));
+			auto outstanding = con.Submit("SELECT * FROM range(100000)");
+			REQUIRE_FALSE(outstanding->HasError());
+			duckdb::unique_ptr<QueryResultStream<>> stream;
+			if (streaming) {
+				stream = make_uniq<QueryResultStream<>>(std::move(outstanding));
+				REQUIRE(stream->Fetch());
+			}
+			if (sql_commit) {
+				REQUIRE(tester.Query("COMMIT")->HasError());
+			} else {
+				int64_t timestamp = 99;
+				uint64_t sequence = 99;
+				bool has_hlc = true;
+				char *error = nullptr;
+				REQUIRE(duckdb_commit_transaction(tester.connection, &timestamp, &sequence, &has_hlc, &error) ==
+				        DuckDBError);
+				REQUIRE(error);
+				duckdb_free(error);
+				REQUIRE_FALSE(has_hlc);
+			}
+			REQUIRE(con.context->transaction.HasActiveTransaction());
+			REQUIRE_FALSE(con.context->transaction.IsAutoCommit());
+			if (streaming) {
+				stream->Close();
+			} else {
+				outstanding->Close();
+			}
+			auto committed = CommitWithHLC(tester.connection);
+			REQUIRE(committed.sequence == before.sequence + 1);
+			auto rows = tester.Query("SELECT count(*), sum(i) FROM commit_cleanup");
+			REQUIRE_NO_FAIL(*rows);
+			REQUIRE(rows->Fetch<int64_t>(0, 0) == 1);
+			REQUIRE(rows->Fetch<int64_t>(1, 0) == 42);
 		}
-		CommitHLC committed;
-		if (sql_commit) {
-			REQUIRE_NO_FAIL(tester.Query("COMMIT"));
-			committed = ReadCommitHLC(tester.connection);
-		} else {
-			committed = CommitWithHLC(tester.connection);
-		}
-		REQUIRE(committed.sequence == before.sequence + 1);
-		RequireCommitHLC(tester.connection, committed);
-		REQUIRE_FALSE(con.context->transaction.HasActiveTransaction());
-		REQUIRE(con.context->transaction.IsAutoCommit());
-		if (streaming) {
-			REQUIRE_FALSE(stream->Cast<StreamQueryResult>().IsOpen());
-			REQUIRE_THROWS(stream->Fetch());
-		} else {
-			REQUIRE_THROWS(pending->ExecuteTask());
-			REQUIRE_THROWS(pending->Execute());
-		}
-		auto rows = tester.Query("SELECT count(*), sum(i) FROM commit_cleanup");
-		REQUIRE_NO_FAIL(*rows);
-		REQUIRE(rows->Fetch<int64_t>(0, 0) == 1);
-		REQUIRE(rows->Fetch<int64_t>(1, 0) == 42);
 	}
 }
 
-TEST_CASE("C API commit cleans up pending results without an explicit transaction", "[capi][commit_hlc]") {
+TEST_CASE("C API commit refuses pending results without an explicit transaction", "[capi][commit_hlc]") {
 	CAPITester tester;
 	REQUIRE(tester.OpenDatabase(nullptr));
 	auto &con = *reinterpret_cast<Connection *>(tester.connection);
 	auto before = ReadCommitHLC(tester.connection);
-	auto pending = con.PendingQuery("SELECT sum(i) FROM range(100000) t(i)");
+	auto pending = con.Submit("SELECT sum(i) FROM range(100000) t(i)");
 	REQUIRE_FALSE(pending->HasError());
 	int64_t timestamp = 99;
 	uint64_t sequence = 99;
 	bool has_hlc = true;
 	char *error = nullptr;
-	auto state = duckdb_commit_transaction(tester.connection, &timestamp, &sequence, &has_hlc, &error);
-	string message = error ? error : "";
+	REQUIRE(duckdb_commit_transaction(tester.connection, &timestamp, &sequence, &has_hlc, &error) == DuckDBError);
+	REQUIRE(error);
 	duckdb_free(error);
-	INFO(message);
-	REQUIRE(state == DuckDBError);
-	REQUIRE(message.find("no explicit transaction") != string::npos);
-	REQUIRE(timestamp == 0);
-	REQUIRE(sequence == 0);
 	REQUIRE_FALSE(has_hlc);
-	REQUIRE_FALSE(con.context->transaction.HasActiveTransaction());
-	REQUIRE_THROWS(pending->Execute());
+	pending->Close();
 	RequireCommitHLC(tester.connection, before);
-	REQUIRE_NO_FAIL(tester.Query("SELECT 42"));
 }
 
 TEST_CASE("C API commit returns the modified attached database HLC", "[capi][commit_hlc]") {
@@ -384,7 +366,8 @@ TEST_CASE("C API commit HLC is not replaced by commits during autocheckpoint", "
 		REQUIRE_NO_FAIL(con.Query("PRAGMA disable_checkpoint_on_shutdown"));
 		REQUIRE_NO_FAIL(con.Query("SET wal_autocheckpoint = '1TB'"));
 		REQUIRE_NO_FAIL(con.Query("CREATE TABLE atomic_checkpoint(i INTEGER)"));
-		auto attached = db.instance->GetDatabaseManager().GetDatabase(DatabaseManager::GetDefaultDatabase(*con.context));
+		auto attached =
+		    db.instance->GetDatabaseManager().GetDatabase(DatabaseManager::GetDefaultDatabase(*con.context));
 		REQUIRE(attached);
 		auto &manager = DuckTransactionManager::Get(*attached);
 		auto before = manager.GetCommitHLC();
@@ -400,10 +383,10 @@ TEST_CASE("C API commit HLC is not replaced by commits during autocheckpoint", "
 		std::atomic<bool> done {false};
 		std::thread committing([&]() {
 			state = duckdb_commit_transaction(reinterpret_cast<duckdb_connection>(&con), &committed.timestamp,
-			                                 &committed.sequence, &has_hlc, &error);
+			                                  &committed.sequence, &has_hlc, &error);
 			done = true;
 		});
-		while (manager.GetActiveCheckpoint() == MAX_TRANSACTION_ID && !done) {
+		while (!manager.GetActiveCheckpoint().IsValid() && !done) {
 			std::this_thread::yield();
 		}
 		bool overlapping = !done;
@@ -767,7 +750,8 @@ TEST_CASE("Commit HLC setter rejects concurrent checkpoints and disabled WAL wri
 		Connection con(db);
 		REQUIRE_NO_FAIL(con.Query("CREATE TABLE set_hlc_checkpoint_guard(i INTEGER)"));
 		REQUIRE_NO_FAIL(con.Query("SET debug_checkpoint_sleep_ms = 200"));
-		auto attached = db.instance->GetDatabaseManager().GetDatabase(DatabaseManager::GetDefaultDatabase(*con.context));
+		auto attached =
+		    db.instance->GetDatabaseManager().GetDatabase(DatabaseManager::GetDefaultDatabase(*con.context));
 		REQUIRE(attached);
 		auto &manager = DuckTransactionManager::Get(*attached);
 		auto original = manager.GetCommitHLC();
@@ -778,7 +762,7 @@ TEST_CASE("Commit HLC setter rejects concurrent checkpoints and disabled WAL wri
 			failed = checkpoint_con.Query("CHECKPOINT")->HasError();
 			done = true;
 		});
-		while (manager.GetActiveCheckpoint() == MAX_TRANSACTION_ID && !done) {
+		while (!manager.GetActiveCheckpoint().IsValid() && !done) {
 			std::this_thread::yield();
 		}
 		auto overlapping = !done;
@@ -809,7 +793,6 @@ TEST_CASE("Commit HLC setter rejects concurrent checkpoints and disabled WAL wri
 	}
 	DeleteDatabase(path);
 }
-// End Anybase changes
 
 TEST_CASE("Commit HLC clamps wall time and never resets its sequence", "[commit_hlc]") {
 	CommitVersionManager manager;
@@ -1032,7 +1015,7 @@ TEST_CASE("A concurrent checkpoint stores the HLC of its data snapshot", "[commi
 			checkpoint_failed = checkpoint_con.Query("CHECKPOINT")->HasError();
 			done = true;
 		});
-		while (manager.GetActiveCheckpoint() == MAX_TRANSACTION_ID && !done) {
+		while (!manager.GetActiveCheckpoint().IsValid() && !done) {
 			std::this_thread::yield();
 		}
 		bool overlapped = !done;
@@ -1144,15 +1127,13 @@ TEST_CASE("Concurrent commits share a coherent database HLC", "[capi][commit_hlc
 	REQUIRE_FALSE(failed.load());
 	REQUIRE(ReadCommitHLC(tester.connection).sequence == initial.sequence + 100);
 }
-// End Anybase changes
-
 
 TEST_CASE("Batch column versions preserve ordering and scalar behavior", "[capi][cAnybaseApi]") {
 	CAPITester tester;
 	REQUIRE(tester.OpenDatabase(nullptr));
 	REQUIRE_NO_FAIL(tester.Query("CREATE SCHEMA versions_schema"));
-	REQUIRE_NO_FAIL(tester.Query(
-	    "CREATE TABLE versions_schema.versions(i INTEGER, v INTEGER, \"caf\xC3\xA9\" INTEGER)"));
+	REQUIRE_NO_FAIL(
+	    tester.Query("CREATE TABLE versions_schema.versions(i INTEGER, v INTEGER, \"caf\xC3\xA9\" INTEGER)"));
 	REQUIRE_NO_FAIL(tester.Query("INSERT INTO versions_schema.versions VALUES (1, 2, 3)"));
 	REQUIRE_NO_FAIL(tester.Query("UPDATE versions_schema.versions SET v = 4"));
 
@@ -1161,7 +1142,7 @@ TEST_CASE("Batch column versions preserve ordering and scalar behavior", "[capi]
 	idx_t table_version = 0;
 	char *error = nullptr;
 	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, "versions_schema", "versions", columns, 5, versions,
-	                                  &table_version, &error) == DuckDBSuccess);
+	                                             &table_version, &error) == DuckDBSuccess);
 	REQUIRE(error == nullptr);
 	REQUIRE(table_version == duckdb_get_table_version(tester.connection, "versions_schema", "versions", &error));
 	REQUIRE(error == nullptr);
@@ -1178,8 +1159,8 @@ TEST_CASE("Batch column versions preserve ordering and scalar behavior", "[capi]
 	duckdb::vector<const char *> many_columns(4096, "v");
 	duckdb::vector<idx_t> many_versions(many_columns.size());
 	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, "versions_schema", "versions", many_columns.data(),
-	                                  many_columns.size(), many_versions.data(), &table_version, &error) ==
-	        DuckDBSuccess);
+	                                             many_columns.size(), many_versions.data(), &table_version,
+	                                             &error) == DuckDBSuccess);
 	REQUIRE(error == nullptr);
 	for (auto version : many_versions) {
 		REQUIRE(version == versions[0]);
@@ -1196,7 +1177,7 @@ TEST_CASE("Batch column versions use one transaction and reuse active transactio
 		transaction_t id = 0;
 		context.RunFunctionInTransaction([&]() {
 			auto &catalog = Catalog::GetCatalog(context, INVALID_CATALOG);
-			id = DuckTransaction::Get(context, catalog).transaction_id;
+			id = DuckTransaction::Get(context, catalog).GetTransactionId();
 		});
 		return id;
 	};
@@ -1204,15 +1185,15 @@ TEST_CASE("Batch column versions use one transaction and reuse active transactio
 	idx_t versions[4];
 	idx_t table_version = 0;
 	auto before = transaction_id();
-	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "versions", columns, 4, versions, &table_version,
-	                                  nullptr) == DuckDBSuccess);
+	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "versions", columns, 4, versions,
+	                                             &table_version, nullptr) == DuckDBSuccess);
 	REQUIRE_FALSE(context.transaction.HasActiveTransaction());
 	REQUIRE(transaction_id() == before + 2);
 	REQUIRE(table_version == 1);
 	before = transaction_id();
 	table_version = 0;
-	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "versions", nullptr, 0, nullptr, &table_version,
-	                                  nullptr) == DuckDBSuccess);
+	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "versions", nullptr, 0, nullptr,
+	                                             &table_version, nullptr) == DuckDBSuccess);
 	REQUIRE(transaction_id() == before + 2);
 	REQUIRE_FALSE(context.transaction.HasActiveTransaction());
 	REQUIRE(table_version == 1);
@@ -1220,8 +1201,8 @@ TEST_CASE("Batch column versions use one transaction and reuse active transactio
 	REQUIRE_NO_FAIL(tester.Query("BEGIN"));
 	auto active_id = transaction_id();
 	REQUIRE_NO_FAIL(tester.Query("UPDATE versions SET v = 99"));
-	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, "", "versions", columns, 4, versions, &table_version,
-	                                  nullptr) == DuckDBSuccess);
+	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, "", "versions", columns, 4, versions,
+	                                             &table_version, nullptr) == DuckDBSuccess);
 	REQUIRE(context.transaction.HasActiveTransaction());
 	REQUIRE_FALSE(context.transaction.IsAutoCommit());
 	REQUIRE(transaction_id() == active_id);
@@ -1233,8 +1214,8 @@ TEST_CASE("Batch column versions use one transaction and reuse active transactio
 	REQUIRE(result->Fetch<int32_t>(0, 0) == 2);
 
 	REQUIRE_NO_FAIL(tester.Query("UPDATE versions SET v = 100"));
-	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "versions", columns, 4, versions, &table_version,
-	                                  nullptr) == DuckDBSuccess);
+	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "versions", columns, 4, versions,
+	                                             &table_version, nullptr) == DuckDBSuccess);
 	REQUIRE(table_version == 2);
 	REQUIRE(versions[0] == 2);
 	REQUIRE(versions[1] == 1);
@@ -1249,10 +1230,10 @@ TEST_CASE("Batch column version errors leave output unchanged", "[capi][cAnybase
 	const char *null_column[] = {"i", nullptr};
 	idx_t versions[] = {123, 456};
 	idx_t table_version = 789;
-	auto expect_error = [&](duckdb_connection connection, const char *table, const char *const *names,
-	                        idx_t *output) {
+	auto expect_error = [&](duckdb_connection connection, const char *table, const char *const *names, idx_t *output) {
 		char *error = nullptr;
-		auto state = duckdb_get_table_and_column_versions(connection, nullptr, table, names, 2, output, &table_version, &error);
+		auto state =
+		    duckdb_get_table_and_column_versions(connection, nullptr, table, names, 2, output, &table_version, &error);
 		string message = error ? error : "";
 		duckdb_free(error);
 		INFO(message);
@@ -1269,17 +1250,17 @@ TEST_CASE("Batch column version errors leave output unchanged", "[capi][cAnybase
 	expect_error(tester.connection, "versions", null_column, versions);
 	expect_error(tester.connection, "missing_table", columns, versions);
 	expect_error(tester.connection, "versions", columns, versions);
-	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "missing_table", columns, 2, versions, &table_version,
-	                                  nullptr) == DuckDBError);
+	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "missing_table", columns, 2, versions,
+	                                             &table_version, nullptr) == DuckDBError);
 	char *empty_error = nullptr;
-	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "missing_table", nullptr, 0, nullptr, &table_version,
-	                                  &empty_error) == DuckDBError);
+	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "missing_table", nullptr, 0, nullptr,
+	                                             &table_version, &empty_error) == DuckDBError);
 	REQUIRE(empty_error != nullptr);
 	duckdb_free(empty_error);
 	REQUIRE(table_version == 789);
 	char *null_output_error = nullptr;
 	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "versions", columns, 2, versions, nullptr,
-	                                  &null_output_error) == DuckDBError);
+	                                             &null_output_error) == DuckDBError);
 	REQUIRE(null_output_error != nullptr);
 	duckdb_free(null_output_error);
 	REQUIRE(versions[0] == 123);
@@ -1291,7 +1272,7 @@ TEST_CASE("Batch column version errors leave output unchanged", "[capi][cAnybase
 	char *error = previous_message;
 	const char *physical_column[] = {"i"};
 	REQUIRE(duckdb_get_table_and_column_versions(tester.connection, nullptr, "versions", physical_column, 1, versions,
-	                                  &table_version, &error) == DuckDBSuccess);
+	                                             &table_version, &error) == DuckDBSuccess);
 	REQUIRE(error == nullptr);
 	REQUIRE(versions[0] == 1);
 	REQUIRE(versions[1] == 456);
@@ -1299,7 +1280,6 @@ TEST_CASE("Batch column version errors leave output unchanged", "[capi][cAnybase
 }
 
 TEST_CASE("Test Insert version isolation", "[capi]") {
-
 	duckdb_database db;
 	duckdb_connection con;
 	duckdb_connection con2;
@@ -1315,14 +1295,17 @@ TEST_CASE("Test Insert version isolation", "[capi]") {
 	REQUIRE(duckdb_connect(db, &con2) != DuckDBError);
 
 	// REQUIRE(duckdb_query(con, "CREATE SCHEMA FOO;", NULL) != DuckDBError);
-	REQUIRE(duckdb_query(con, "CREATE TABLE FOO(i INTEGER unique, v INTEGER DEFAULT 5, x INTEGER default 22);", NULL) != DuckDBError);
+	REQUIRE(duckdb_query(con, "CREATE TABLE FOO(i INTEGER unique, v INTEGER DEFAULT 5, x INTEGER default 22);", NULL) !=
+	        DuckDBError);
 	REQUIRE(duckdb_query(con, "Insert INTO FOO VALUES (1, 5, 22), (2, 5, 22);", NULL) != DuckDBError);
 
 	REQUIRE(duckdb_query(con, "Begin Transaction", NULL) != DuckDBError);
 	REQUIRE(duckdb_query(con, "Insert INTO FOO VALUES (3, 5, 22), (4, 5, 22);", NULL) != DuckDBError);
 	REQUIRE(duckdb_query(con, "select * from FOO", NULL) != DuckDBError);
-	REQUIRE(duckdb_query(con, "INSERT INTO FOO values (1, 5, 22) on conflict do update set v = 10;", NULL) != DuckDBError);
-	REQUIRE(duckdb_query(con, "INSERT INTO FOO values (2, 5, 22) on conflict do update set x = 15;", NULL) != DuckDBError);
+	REQUIRE(duckdb_query(con, "INSERT INTO FOO values (1, 5, 22) on conflict do update set v = 10;", NULL) !=
+	        DuckDBError);
+	REQUIRE(duckdb_query(con, "INSERT INTO FOO values (2, 5, 22) on conflict do update set x = 15;", NULL) !=
+	        DuckDBError);
 
 	tableVersion = duckdb_get_table_version(con, "", "FOO", nullptr);
 	vColumnVersion = duckdb_get_column_version(con, "", "FOO", "v", nullptr);
@@ -1333,10 +1316,8 @@ TEST_CASE("Test Insert version isolation", "[capi]") {
 	REQUIRE(vColumnVersion == 1);
 	REQUIRE(xColumnVersion == 1);
 
-
 	REQUIRE(duckdb_query(con, "commit", NULL) != DuckDBError);
 	REQUIRE(duckdb_query(con, "select * from FOO", &result) != DuckDBError);
-
 
 	tableVersion = duckdb_get_table_version(con, "", "FOO", nullptr);
 	vColumnVersion = duckdb_get_column_version(con, "", "FOO", "v", nullptr);
@@ -1371,15 +1352,16 @@ TEST_CASE("Get table row count", "[capi]") {
 	REQUIRE(duckdb_open(nullptr, &db) != DuckDBError);
 	REQUIRE(duckdb_connect(db, &con) != DuckDBError);
 
-	REQUIRE(duckdb_query(con, "CREATE TABLE FOO(i INTEGER unique, v INTEGER DEFAULT 5, x INTEGER default 22);", NULL) != DuckDBError);
+	REQUIRE(duckdb_query(con, "CREATE TABLE FOO(i INTEGER unique, v INTEGER DEFAULT 5, x INTEGER default 22);", NULL) !=
+	        DuckDBError);
 	REQUIRE(duckdb_query(con, "Insert INTO FOO VALUES (1, 5, 22), (2, 5, 22);", NULL) != DuckDBError);
 
-	row_count = duckdb_estimated_row_count(con,nullptr, nullptr, "FOO", nullptr);
+	row_count = duckdb_estimated_row_count(con, nullptr, nullptr, "FOO", nullptr);
 	REQUIRE(row_count == 2);
 
 	REQUIRE(duckdb_query(con, "Insert INTO FOO VALUES (3, 5, 22), (4, 5, 22);", NULL) != DuckDBError);
 
-	row_count = duckdb_estimated_row_count(con,nullptr, nullptr, "FOO", nullptr);
+	row_count = duckdb_estimated_row_count(con, nullptr, nullptr, "FOO", nullptr);
 	REQUIRE(row_count == 4);
 
 	duckdb_disconnect(&con);
@@ -1511,8 +1493,10 @@ TEST_CASE("Append C-Arrow Table", "[cAnybaseApi]") {
 	REQUIRE(duckdb_open(nullptr, &db) != DuckDBError);
 	REQUIRE(duckdb_connect(db, &con) != DuckDBError);
 
-	REQUIRE(duckdb_query(con, "CREATE TABLE FOO(i INTEGER PRIMARY KEY, v INTEGER, x INTEGER);", nullptr) != DuckDBError);
-	REQUIRE(duckdb_query(con, "CREATE TABLE BAR(i INTEGER PRIMARY KEY, v INTEGER, x INTEGER);", nullptr) != DuckDBError);
+	REQUIRE(duckdb_query(con, "CREATE TABLE FOO(i INTEGER PRIMARY KEY, v INTEGER, x INTEGER);", nullptr) !=
+	        DuckDBError);
+	REQUIRE(duckdb_query(con, "CREATE TABLE BAR(i INTEGER PRIMARY KEY, v INTEGER, x INTEGER);", nullptr) !=
+	        DuckDBError);
 	REQUIRE(duckdb_query(con, "Insert INTO FOO VALUES (1, 5, 22), (2, 5, 22);", nullptr) != DuckDBError);
 
 	REQUIRE((duckdb_query(con, "BEGIN TRANSACTION", nullptr) != DuckDBError));
@@ -1544,7 +1528,8 @@ TEST_CASE("Append C-Arrow Table", "[cAnybaseApi]") {
 	duckdb_appender_add_column(appender, "i");
 	duckdb_appender_add_column(appender, "v");
 	duckdb_appender_add_column(appender, "x");
-	REQUIRE(duckdb_data_chunks_to_arrow_array(result, chunks, count, (duckdb_arrow_array *)&arrow_array) == DuckDBSuccess);
+	REQUIRE(duckdb_data_chunks_to_arrow_array(result, chunks, count, (duckdb_arrow_array *)&arrow_array) ==
+	        DuckDBSuccess);
 	REQUIRE(duckdb_to_arrow_schema(arrow_options, types, column_names, column_count, &arrow_schema) == nullptr);
 	REQUIRE(duckdb_append_arrow(con, appender, arrow_array, &arrow_schema) == nullptr);
 	REQUIRE(duckdb_appender_close(appender) == DuckDBSuccess);
@@ -1582,7 +1567,7 @@ TEST_CASE("Append C-Arrow Table", "[cAnybaseApi]") {
 	for (auto i = 0UL; i < count; i++) {
 		duckdb_destroy_data_chunk(&chunks[i]);
 	}
-	delete [] chunks;
+	delete[] chunks;
 	duckdb_destroy_result(&result);
 	duckdb_destroy_result(&append_result);
 	duckdb_disconnect(&con);
@@ -1606,8 +1591,8 @@ TEST_CASE("Append C-Arrow Table", "[cAnybaseApi]") {
 // 	REQUIRE(duckdb_connect(db, &con2) != DuckDBError);
 //
 // 	// REQUIRE(duckdb_query(con, "CREATE SCHEMA FOO;", NULL) != DuckDBError);
-// 	REQUIRE(duckdb_query(con, "CREATE TABLE FOO(i INTEGER unique, v INTEGER DEFAULT 5, x INTEGER default 22);", NULL) != DuckDBError);
-// 	REQUIRE(duckdb_query(con, "Insert INTO FOO VALUES (1, 5, 22), (2, 5, 22);", NULL) != DuckDBError);
+// 	REQUIRE(duckdb_query(con, "CREATE TABLE FOO(i INTEGER unique, v INTEGER DEFAULT 5, x INTEGER default 22);", NULL) !=
+// DuckDBError); 	REQUIRE(duckdb_query(con, "Insert INTO FOO VALUES (1, 5, 22), (2, 5, 22);", NULL) != DuckDBError);
 //
 // 	REQUIRE(duckdb_query(con, "Begin Transaction", NULL) != DuckDBError);
 // 	REQUIRE(duckdb_query(con, "update FOO set v = 22 where i = 1;", NULL) != DuckDBError);
@@ -1655,14 +1640,16 @@ TEST_CASE("Append C-Arrow Table", "[cAnybaseApi]") {
 // 	REQUIRE(duckdb_connect(db, &con2) != DuckDBError);
 //
 // 	REQUIRE(duckdb_query(con, "CREATE SCHEMA FOO;", NULL) != DuckDBError);
-// 	REQUIRE(duckdb_query(con, "CREATE TABLE FOO.FOO(i INTEGER unique, v INTEGER DEFAULT 5, x INTEGER default 22);", NULL) != DuckDBError);
-// 	REQUIRE(duckdb_query(con, "Insert INTO FOO.FOO VALUES (1, 5, 22), (2, 5, 22);", NULL) != DuckDBError);
+// 	REQUIRE(duckdb_query(con, "CREATE TABLE FOO.FOO(i INTEGER unique, v INTEGER DEFAULT 5, x INTEGER default 22);",
+// NULL) != DuckDBError); 	REQUIRE(duckdb_query(con, "Insert INTO FOO.FOO VALUES (1, 5, 22), (2, 5, 22);", NULL) !=
+// DuckDBError);
 //
 // 	REQUIRE(duckdb_query(con, "Begin Transaction", NULL) != DuckDBError);
 // 	REQUIRE(duckdb_query(con, "Insert INTO FOO.FOO VALUES (3, 5, 22), (4, 5, 22);", NULL) != DuckDBError);
 // 	REQUIRE(duckdb_query(con, "select * from FOO.FOO", NULL) != DuckDBError);
-// 	REQUIRE(duckdb_query(con, "INSERT INTO FOO.FOO values (1, 5, 22) on conflict do update set v = 10;", NULL) != DuckDBError);
-// 	REQUIRE(duckdb_query(con, "INSERT INTO FOO.FOO values (2, 5, 22) on conflict do update set x = 15;", NULL) != DuckDBError);
+// 	REQUIRE(duckdb_query(con, "INSERT INTO FOO.FOO values (1, 5, 22) on conflict do update set v = 10;", NULL) !=
+// DuckDBError); 	REQUIRE(duckdb_query(con, "INSERT INTO FOO.FOO values (2, 5, 22) on conflict do update set x = 15;",
+// NULL) != DuckDBError);
 //
 // 	tableVersion = duckdb_get_table_version(con, "FOO", "FOO", nullptr);
 // 	vColumnVersion = duckdb_get_column_version(con, "FOO", "FOO", "v", nullptr);
@@ -1712,9 +1699,10 @@ TEST_CASE("Append C-Arrow Table", "[cAnybaseApi]") {
 // 	idx_t iColumnVersion = 0;
 // 	idx_t xColumnVersion = 0;
 //
-// 	REQUIRE(duckdb_open("/Users/jeremyosterhoudt/Development/apps/GE/ampere/data/ods-runtime-normal/storage/Foo/0/Foo_0.db", &db) != DuckDBError);
-// 	REQUIRE(duckdb_connect(db, &con) != DuckDBError);
-// 	REQUIRE(duckdb_query(con, "checkpoint", NULL) != DuckDBError);
+// 	REQUIRE(duckdb_open("/Users/jeremyosterhoudt/Development/apps/GE/ampere/data/ods-runtime-normal/storage/Foo/0/Foo_0.db",
+// &db) != DuckDBError); 	REQUIRE(duckdb_connect(db, &con) != DuckDBError); 	REQUIRE(duckdb_query(con, "checkpoint",
+// NULL)
+// != DuckDBError);
 //
 // 	tableVersion = duckdb_get_table_version(con, nullptr, "FOO", nullptr);
 // 	iColumnVersion = duckdb_get_column_version(con, nullptr, "FOO", "i", nullptr);
@@ -1750,10 +1738,8 @@ TEST_CASE("Convert DuckDBResult to Arrow Array in C API", "[cAnybaseApi]") {
 	duckdb_close(&db);
 }
 
-// This test requires physical storage which is hard to do cross-platform with C++ 11.  Keeping commented out for test reference
-// TEST_CASE("Snapshot header tests", "[cAnybaseApi]") {
-// 	duckdb_database db;
-// 	duckdb_connection con;
+// This test requires physical storage which is hard to do cross-platform with C++ 11.  Keeping commented out for test
+// reference TEST_CASE("Snapshot header tests", "[cAnybaseApi]") { 	duckdb_database db; 	duckdb_connection con;
 //
 // 	std::remove("<path>/header-test.db");
 // 	auto exists = access("<path>/baseHeaderTest.db", 0) != -1;
@@ -1819,7 +1805,8 @@ TEST_CASE("Convert DuckDB Chunks to Arrow Array in C API", "[cAnybaseApi]") {
 		chunks[i] = duckdb_result_get_chunk(result, i);
 	}
 
-	REQUIRE(duckdb_data_chunks_to_arrow_array(result, chunks, count, (duckdb_arrow_array *)&arrow_array) == DuckDBSuccess);
+	REQUIRE(duckdb_data_chunks_to_arrow_array(result, chunks, count, (duckdb_arrow_array *)&arrow_array) ==
+	        DuckDBSuccess);
 	REQUIRE(arrow_array->length == 2);
 
 	arrow_array->release(arrow_array);
@@ -1827,7 +1814,7 @@ TEST_CASE("Convert DuckDB Chunks to Arrow Array in C API", "[cAnybaseApi]") {
 	for (auto i = 0UL; i < count; i++) {
 		duckdb_destroy_data_chunk(&chunks[i]);
 	}
-	delete [] chunks;
+	delete[] chunks;
 	duckdb_destroy_result(&result); // segmentation failure happens here
 	duckdb_disconnect(&con);
 	duckdb_close(&db);
@@ -1855,13 +1842,15 @@ TEST_CASE("Convert DuckDB Chunk column to Arrow Array in C API", "[cAnybaseApi]"
 	}
 
 	// Check column 0
-	REQUIRE(duckdb_data_chunk_column_to_arrow_array(con, chunks, count, 0, (duckdb_arrow_array *)&i_arrow_array) == DuckDBSuccess);
+	REQUIRE(duckdb_data_chunk_column_to_arrow_array(con, chunks, count, 0, (duckdb_arrow_array *)&i_arrow_array) ==
+	        DuckDBSuccess);
 	REQUIRE(i_arrow_array->length == 2);
 	REQUIRE(i_arrow_array->n_buffers == 1);
 	REQUIRE(i_arrow_array->n_children == 1);
 
 	// Check column 1
-	REQUIRE(duckdb_data_chunk_column_to_arrow_array(con, chunks, count, 1, (duckdb_arrow_array *)&s_arrow_array) == DuckDBSuccess);
+	REQUIRE(duckdb_data_chunk_column_to_arrow_array(con, chunks, count, 1, (duckdb_arrow_array *)&s_arrow_array) ==
+	        DuckDBSuccess);
 	REQUIRE(s_arrow_array->length == 2);
 	REQUIRE(s_arrow_array->n_buffers == 1);
 	REQUIRE(s_arrow_array->n_children == 1);
@@ -1890,7 +1879,10 @@ TEST_CASE("Convert DuckDB UUID Chunk column to Arrow Array is 16 Byte Binary in 
 	REQUIRE(duckdb_connect(db, &con) != DuckDBError);
 
 	REQUIRE(duckdb_query(con, "CREATE TABLE test(i INTEGER, s UUID);", nullptr) != DuckDBError);
-	REQUIRE(duckdb_query(con, "Insert INTO test VALUES (1, '00000000-0000-0000-0000-000000000000'), (2, '00010203-0405-0607-0809-0a0b0c0d0e0f');", nullptr) != DuckDBError);
+	REQUIRE(duckdb_query(con,
+	                     "Insert INTO test VALUES (1, '00000000-0000-0000-0000-000000000000'), (2, "
+	                     "'00010203-0405-0607-0809-0a0b0c0d0e0f');",
+	                     nullptr) != DuckDBError);
 	REQUIRE((duckdb_query(con, "SELECT * FROM test;", &result) != DuckDBError));
 
 	auto count = duckdb_result_chunk_count(result);
@@ -1901,13 +1893,15 @@ TEST_CASE("Convert DuckDB UUID Chunk column to Arrow Array is 16 Byte Binary in 
 	}
 
 	// Check column 0
-	REQUIRE(duckdb_data_chunk_column_to_arrow_array(con, chunks, count, 0, (duckdb_arrow_array *)&i_arrow_array) == DuckDBSuccess);
+	REQUIRE(duckdb_data_chunk_column_to_arrow_array(con, chunks, count, 0, (duckdb_arrow_array *)&i_arrow_array) ==
+	        DuckDBSuccess);
 	REQUIRE(i_arrow_array->length == 2);
 	REQUIRE(i_arrow_array->n_buffers == 1);
 	REQUIRE(i_arrow_array->n_children == 1);
 
 	// Check column 1
-	REQUIRE(duckdb_data_chunk_column_to_arrow_array(con, chunks, count, 1, (duckdb_arrow_array *)&s_arrow_array) == DuckDBSuccess);
+	REQUIRE(duckdb_data_chunk_column_to_arrow_array(con, chunks, count, 1, (duckdb_arrow_array *)&s_arrow_array) ==
+	        DuckDBSuccess);
 	REQUIRE(s_arrow_array->length == 2);
 	REQUIRE(s_arrow_array->n_buffers == 1);
 	REQUIRE(s_arrow_array->n_children == 1);
@@ -1960,13 +1954,11 @@ TEST_CASE("Test DataChunk C API reference", "[cAnybaseApi]") {
 	REQUIRE(*(other_col2_ptr + 2) == 12);
 	REQUIRE(duckdb_data_chunk_get_size(data_chunk) == 1);
 
-
-
 	duckdb_destroy_data_chunk(&data_chunk);
 	duckdb_destroy_data_chunk(&other_chunk);
 	duckdb_destroy_logical_type(&types[0]);
 	duckdb_destroy_logical_type(&types[1]);
-    printf("Test DataChunk C API reference passed\n");
+	printf("Test DataChunk C API reference passed\n");
 }
 
 TEST_CASE("Test MergeDataChunk in C API", "[cAnybaseApi]") {
@@ -2180,18 +2172,22 @@ TEST_CASE("Test MergeDataChunk in C API", "[cAnybaseApi]") {
 // 	duckdb_set_cdc_callback(db, some_func2);
 // 	REQUIRE(duckdb_connect(db, &connection1) != DuckDBError);
 //
-// 	// REQUIRE(duckdb_query(connection1, "create table person (id int, \"name\" varchar, address varchar, age int, title varchar, active boolean, primary key (id))", nullptr) != DuckDBError);
-// 	REQUIRE(duckdb_query(connection1, "create table person (id int, \"name\" varchar, address varchar, age int, title varchar, active boolean)", nullptr) != DuckDBError);
-// 	REQUIRE(duckdb_query(connection1, "INSERT INTO person VALUES (1, 'Jer', '132 fake street', 67, 'The main guy who writes shit', true), (2, 'Jen', '132 fake street', 67, 'HM', true), (1, 'Jer', '132 fake street', 67, 'The main guy who writes shit', true), (2, 'Gog', '132 fake street', 67, 'HM', true)", nullptr) != DuckDBError);
-// 	// REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+// 	// REQUIRE(duckdb_query(connection1, "create table person (id int, \"name\" varchar, address varchar, age int, title
+// varchar, active boolean, primary key (id))", nullptr) != DuckDBError); 	REQUIRE(duckdb_query(connection1, "create
+// table person (id int, \"name\" varchar, address varchar, age int, title varchar, active boolean)", nullptr) !=
+// DuckDBError); 	REQUIRE(duckdb_query(connection1, "INSERT INTO person VALUES (1, 'Jer', '132 fake street', 67, 'The
+// main guy who writes shit', true), (2, 'Jen', '132 fake street', 67, 'HM', true), (1, 'Jer', '132 fake street', 67,
+// 'The main guy who writes shit', true), (2, 'Gog', '132 fake street', 67, 'HM', true)", nullptr) != DuckDBError);
+// 	// REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+// 4, 1)", nullptr) != DuckDBError);
 //
 // 	REQUIRE(duckdb_begin_transaction(connection1, 12345, 1, nullptr) != DuckDBError);
-// 	// REQUIRE(duckdb_query(connection1, "UPDATE person SET \"name\" = 'The Dude', age = 44 where id = 1", nullptr) != DuckDBError);
-// 	REQUIRE(duckdb_query(connection1, "DELETE FROM person", nullptr) != DuckDBError);
+// 	// REQUIRE(duckdb_query(connection1, "UPDATE person SET \"name\" = 'The Dude', age = 44 where id = 1", nullptr) !=
+// DuckDBError); 	REQUIRE(duckdb_query(connection1, "DELETE FROM person", nullptr) != DuckDBError);
 // 	REQUIRE(duckdb_query(connection1, "COMMIT", nullptr) != DuckDBError);
 // 	REQUIRE(duckdb_begin_transaction(connection1, 12345, 1, nullptr) != DuckDBError);
-// 	REQUIRE(duckdb_query(connection1, "INSERT INTO person VALUES (2, 'Jen', '132 fake street', 67, 'HM', true)", nullptr) != DuckDBError);
-// 	REQUIRE(duckdb_query(connection1, "COMMIT", nullptr) != DuckDBError);
+// 	REQUIRE(duckdb_query(connection1, "INSERT INTO person VALUES (2, 'Jen', '132 fake street', 67, 'HM', true)",
+// nullptr) != DuckDBError); 	REQUIRE(duckdb_query(connection1, "COMMIT", nullptr) != DuckDBError);
 // 	duckdb_query(connection1, "DELETE FROM person", nullptr);
 // 	duckdb_disconnect(&connection1);
 // 	duckdb_close(&db);
@@ -2212,2324 +2208,3097 @@ TEST_CASE("Test MergeDataChunk in C API", "[cAnybaseApi]") {
 //
 // 	REQUIRE(duckdb_begin_transaction(connection1, 12345, 1, nullptr) != DuckDBError);
 //
-//     // REQUIRE(duckdb_query(connection1, "CREATE TABLE if not exists FOO(id BIGINT unique, val INTEGER default 22, xtra INTEGER default 11)", nullptr) != DuckDBError);
+//     // REQUIRE(duckdb_query(connection1, "CREATE TABLE if not exists FOO(id BIGINT unique, val INTEGER default 22,
+//     xtra INTEGER default 11)", nullptr) != DuckDBError);
 //     // REQUIRE(duckdb_query(connection1, "INSERT INTO FOO (id) VALUES (1), (2)", nullptr) != DuckDBError);
 // 	// REQUIRE(duckdb_query(connection1, "BEGIN TRANSACTION", nullptr) != DuckDBError);
 //
-//     REQUIRE(duckdb_query(connection1, "CREATE TABLE if not exists FOO(id BIGINT, val INTEGER, xtra INTEGER, other integer)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
-//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "CREATE TABLE if not exists FOO(id BIGINT, val INTEGER, xtra INTEGER, other
+//     integer)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124),
+//     (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2,
+//     8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError); REQUIRE(duckdb_query(connection1, "INSERT
+//     INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7, 4, 1)", nullptr) != DuckDBError);
+//     REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (1, 22, 11, 124), (2, 8, 31, 125), (3, 3, 3, 3), (2, 7,
+//     4, 1)", nullptr) != DuckDBError);
 // 	REQUIRE(duckdb_query(connection1, "COMMIT", nullptr) != DuckDBError);
 //
-//     // REQUIRE(duckdb_query(connection1, "UPDATE FOO SET val = 5 where val = 8 or other = 125", nullptr) != DuckDBError);
+//     // REQUIRE(duckdb_query(connection1, "UPDATE FOO SET val = 5 where val = 8 or other = 125", nullptr) !=
+//     DuckDBError);
 //     // REQUIRE(duckdb_query(connection1, "DELETE FROM FOO where id = 2", nullptr) != DuckDBError);
 //     // REQUIRE(duckdb_query(connection1, "INSERT INTO FOO VALUES (2, 8, 31, 125)", nullptr) != DuckDBError);
 //     // REQUIRE(duckdb_query(connection1, "BEGIN TRANSACTION", nullptr) != DuckDBError);
@@ -4539,7 +5308,8 @@ TEST_CASE("Test MergeDataChunk in C API", "[cAnybaseApi]") {
 // 	// REQUIRE(duckdb_query(connection1, "BEGIN TRANSACTION", nullptr) != DuckDBError);
 //  //    // REQUIRE(duckdb_query(connection1, "UPDATE FOO SET val = 5 where id = 2", nullptr) != DuckDBError);
 //  //    REQUIRE(duckdb_query(connection1, "UPDATE FOO SET val = 44 where id = 1", nullptr) != DuckDBError);
-//  //    REQUIRE(duckdb_query(connection1, "UPDATE FOO SET val = 5 where val = 8 and other = 125", nullptr) != DuckDBError);
+//  //    REQUIRE(duckdb_query(connection1, "UPDATE FOO SET val = 5 where val = 8 and other = 125", nullptr) !=
+//  DuckDBError);
 //  //    // REQUIRE(duckdb_query(connection1, "UPDATE FOO SET val = 4 where val = 5", nullptr) != DuckDBError);
 //  //    // REQUIRE(duckdb_query(connection1, "UPDATE FOO SET val = 3 where val = 4", nullptr) != DuckDBError);
 //  //    REQUIRE(duckdb_query(connection1, "COMMIT", nullptr) != DuckDBError);
@@ -4551,3 +5321,25 @@ TEST_CASE("Test MergeDataChunk in C API", "[cAnybaseApi]") {
 //     // duckdb_disconnect(&connection2);
 //     duckdb_close(&db);
 // }
+TEST_CASE("Commit HLC survives checkpoint on shutdown", "[capi][commit_hlc][wal]") {
+	auto path = TestCreatePath("commit_hlc_shutdown.db");
+	DeleteDatabase(path);
+	CommitHLC expected;
+	{
+		CAPITester tester;
+		REQUIRE(tester.OpenDatabase(path.c_str()));
+		REQUIRE_NO_FAIL(tester.Query("CREATE TABLE shutdown_hlc(i INTEGER)"));
+		REQUIRE_NO_FAIL(tester.Query("INSERT INTO shutdown_hlc VALUES (42)"));
+		expected = ReadCommitHLC(tester.connection);
+		REQUIRE(expected.sequence > 0);
+	}
+	{
+		CAPITester tester;
+		REQUIRE(tester.OpenDatabase(path.c_str()));
+		RequireCommitHLC(tester.connection, expected);
+		auto rows = tester.Query("SELECT i FROM shutdown_hlc");
+		REQUIRE_NO_FAIL(*rows);
+		REQUIRE(rows->Fetch<int32_t>(0, 0) == 42);
+	}
+}
+//end Anybase changes

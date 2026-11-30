@@ -13,6 +13,13 @@ Expression::Expression(ExpressionType type, ExpressionClass expression_class, Lo
     : BaseExpression(type, expression_class), return_type(std::move(return_type)) {
 }
 
+unique_ptr<Expression> Expression::PreserveReturnType(const LogicalType &type, unique_ptr<Expression> replacement) {
+	D_ASSERT(replacement);
+	D_ASSERT(replacement->GetReturnType() == type);
+	replacement->SetReturnType(type);
+	return replacement;
+}
+
 Expression::~Expression() {
 }
 
@@ -62,6 +69,16 @@ bool Expression::CanThrow() const {
 	bool can_throw = false;
 	ExpressionIterator::EnumerateChildren(*this, [&](const Expression &child) { can_throw |= child.CanThrow(); });
 	return can_throw;
+}
+
+bool Expression::RequiresRebind() const {
+	bool requires_rebind = false;
+	ExpressionIterator::EnumerateChildren(*this, [&](const Expression &child) {
+		if (child.RequiresRebind()) {
+			requires_rebind = true;
+		}
+	});
+	return requires_rebind;
 }
 
 bool Expression::PropagatesNullValues() const {
@@ -123,6 +140,10 @@ bool Expression::Equals(const unique_ptr<Expression> &left, const unique_ptr<Exp
 
 bool Expression::ListEquals(const vector<unique_ptr<Expression>> &left, const vector<unique_ptr<Expression>> &right) {
 	return ExpressionUtil::ListEquals(left, right);
+}
+
+void Expression::SetVerificationStats(unique_ptr<BaseStatistics> stats) {
+	verification_stats = std::move(stats);
 }
 
 } // namespace duckdb

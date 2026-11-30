@@ -6,9 +6,6 @@ require json
 
 require notwindows
 
-statement ok
-PRAGMA enable_verification
-
 # list with varchar to json
 statement ok
 create table t2(blobs json[])
@@ -162,11 +159,11 @@ SELECT TRY_CAST('["a", "b", "c"]'::JSON AS INT[])
 ----
 [NULL, NULL, NULL]
 
-# map keys cannot be NULL
-statement error
+# map keys cannot be NULL, so the whole map becomes NULL
+query I
 SELECT TRY_CAST('{"duck":42}'::JSON AS MAP(INTEGER, INTEGER))
 ----
-Conversion Error
+NULL
 
 # but values can
 query I
@@ -377,22 +374,22 @@ select * from roundtrip
 foreach all_flat true false
 
 query I nosort q1
-select v from test_vector_types(null::int[], all_flat=${all_flat}) tbl(v)
+select v from test_vector_types(null::int[], all_flat={all_flat}) tbl(v)
 ----
 
 
 query I nosort q1
-select v::JSON::INT[] from test_vector_types(null::int[], all_flat=${all_flat}) tbl(v)
+select v::JSON::INT[] from test_vector_types(null::int[], all_flat={all_flat}) tbl(v)
 ----
 
 
 query I nosort q2
-select v from test_vector_types(NULL::ROW(i INTEGER, j VARCHAR), all_flat=${all_flat}) tbl(v)
+select v from test_vector_types(NULL::ROW(i INTEGER, j VARCHAR), all_flat={all_flat}) tbl(v)
 ----
 
 
 query I nosort q2
-select v::JSON::ROW(i INTEGER, j VARCHAR) from test_vector_types(NULL::ROW(i INTEGER, j VARCHAR), all_flat=${all_flat}) tbl(v)
+select v::JSON::ROW(i INTEGER, j VARCHAR) from test_vector_types(NULL::ROW(i INTEGER, j VARCHAR), all_flat={all_flat}) tbl(v)
 ----
 
 

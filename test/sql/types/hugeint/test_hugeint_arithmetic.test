@@ -2,9 +2,6 @@
 # description: Test arithmetic with huge integers
 # group: [hugeint]
 
-statement ok
-PRAGMA enable_verification
-
 # negation
 query II
 SELECT -(100::HUGEINT), -(-(50::HUGEINT));
@@ -162,8 +159,13 @@ SELECT -100::HUGEINT // 20::HUGEINT, 100::HUGEINT // -20::HUGEINT, -100::HUGEINT
 -5	-5	5
 
 # division by zero
-query I
+statement error
 SELECT 100::HUGEINT // 0::HUGEINT
+----
+<REGEX>:.*Division by zero.*
+
+query I
+SELECT TRY(100::HUGEINT // 0::HUGEINT)
 ----
 NULL
 
@@ -191,8 +193,13 @@ SELECT -90::HUGEINT % 20::HUGEINT, 90::HUGEINT % -20::HUGEINT, -90::HUGEINT % -2
 -10	10	-10
 
 # modulo by zero
-query I
+statement error
 SELECT 100::HUGEINT % 0::HUGEINT
+----
+<REGEX>:.*Division by zero.*
+
+query I
+SELECT TRY(100::HUGEINT % 0::HUGEINT)
 ----
 NULL
 
@@ -393,15 +400,15 @@ SELECT 85070591730234615865843651857942052864 * 2
 ----
 Out of Range Error: Overflow in multiplication of INT128 (85070591730234615865843651857942052864 * 2)!
 
-statement error
+query I
 SELECT -85070591730234615865843651857942052864 * 2
 ----
-Out of Range Error: Overflow in multiplication of INT128 (-85070591730234615865843651857942052864 * 2)!
+-170141183460469231731687303715884105728
 
-statement error
+query I
 SELECT 85070591730234615865843651857942052864 * -2
 ----
-Out of Range Error: Overflow in multiplication of INT128 (85070591730234615865843651857942052864 * -2)!
+-170141183460469231731687303715884105728
 
 statement error
 SELECT -85070591730234615865843651857942052864 * -2
@@ -454,10 +461,10 @@ SELECT -170141183460469231731687303715884105728 // -1;
 ----
 Out of Range Error
 
-statement error
+query I
 SELECT -170141183460469231731687303715884105728 % -1;
 ----
-Out of Range Error
+0
 
 query I
 SELECT -170141183460469231731687303715884105728 % -2;

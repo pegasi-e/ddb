@@ -29,7 +29,7 @@ public:
 	template <class TARGET>
 	TARGET &Cast() {
 		if (type != TARGET::TYPE) {
-			throw InternalException("Failed to cast result modifier to type - result modifier type mismatch");
+			InternalException::Throw("Failed to cast result modifier to type - result modifier type mismatch");
 		}
 		return reinterpret_cast<TARGET &>(*this);
 	}
@@ -37,7 +37,7 @@ public:
 	template <class TARGET>
 	const TARGET &Cast() const {
 		if (type != TARGET::TYPE) {
-			throw InternalException("Failed to cast result modifier to type - result modifier type mismatch");
+			InternalException::Throw("Failed to cast result modifier to type - result modifier type mismatch");
 		}
 		return reinterpret_cast<const TARGET &>(*this);
 	}
@@ -103,6 +103,9 @@ public:
 	//! Returns a pointer to the expression - should only be used for limit-agnostic optimizations.
 	//! Prefer using the methods above in other scenarios.
 	unique_ptr<Expression> &GetExpression() {
+		return expression;
+	}
+	const unique_ptr<Expression> &GetExpression() const {
 		return expression;
 	}
 

@@ -1,6 +1,6 @@
+//begin Anybase changes
 #pragma once
 
-// start Anybase changes
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/types/vector_cache.hpp"
 #include "duckdb/common/unordered_map.hpp"
@@ -58,9 +58,10 @@ public:
 		return *entry;
 	}
 	DataTable &table;
+
 private:
 	MergerFetchScope *previous;
 	unordered_map<idx_t, unique_ptr<MergerColumnFetchState>> states;
 };
 } // namespace duckdb
-// end Anybase changes
+//end Anybase changes

@@ -15,9 +15,9 @@
 #include "duckdb/common/serializer/buffered_file_writer.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/storage/block.hpp"
-// Start Anybase changes
+//begin Anybase changes
 #include "duckdb/storage/table/commit_version_manager.hpp"
-// End Anybase changes
+//end Anybase changes
 
 namespace duckdb {
 
@@ -30,6 +30,7 @@ class SchemaCatalogEntry;
 class SequenceCatalogEntry;
 class ScalarMacroCatalogEntry;
 class ViewCatalogEntry;
+class TriggerCatalogEntry;
 class TypeCatalogEntry;
 class TableCatalogEntry;
 class Transaction;
@@ -97,8 +98,12 @@ public:
 
 	void WriteCreateType(const TypeCatalogEntry &entry);
 	void WriteDropType(const TypeCatalogEntry &entry);
-	//! Sets the table used for subsequent insert/delete/update commands
-	void WriteSetTable(const string &schema, const string &table);
+
+	void WriteCreateTrigger(const TriggerCatalogEntry &entry);
+	void WriteDropTrigger(const TriggerCatalogEntry &entry);
+	//! Sets the table used for subsequent insert/delete/update commands. The qualified name holds the (possibly
+	//! nested) schema path of the table followed by the table name.
+	void WriteSetTable(const QualifiedName &table);
 
 	void WriteAlter(CatalogEntry &entry, const AlterInfo &info);
 
@@ -118,9 +123,9 @@ public:
 	//! Truncate the WAL to a previous size, and clear anything currently set in the writer.
 	//! Used during RevertCommit.
 	void Truncate(idx_t size);
-	// Start Anybase changes
+	//begin Anybase changes
 	void Flush(const CommitHLC *commit_hlc = nullptr);
-	// End Anybase changes
+	//end Anybase changes
 	//! Increment the WAL entry count, which is used for the auto-checkpoint threshold.
 	void IncrementWALEntriesCount();
 	void WriteCheckpoint(MetaBlockPointer meta_block);

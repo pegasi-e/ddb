@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/parser/constraint.hpp"
+#include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/common/vector.hpp"
 
 namespace duckdb {
@@ -18,13 +19,15 @@ public:
 	static constexpr const ConstraintType TYPE = ConstraintType::FOREIGN_KEY;
 
 public:
-	DUCKDB_API ForeignKeyConstraint(vector<string> pk_columns, vector<string> fk_columns, ForeignKeyInfo info);
+	DUCKDB_API ForeignKeyConstraint(vector<Identifier> pk_columns, vector<Identifier> fk_columns, ForeignKeyInfo info);
 
 	//! The set of main key table's columns
-	vector<string> pk_columns;
+	vector<Identifier> pk_columns;
 	//! The set of foreign key table's columns
-	vector<string> fk_columns;
+	vector<Identifier> fk_columns;
 	ForeignKeyInfo info;
+	//! The referenced table, including its schema path
+	QualifiedName referenced_table;
 
 public:
 	DUCKDB_API string ToString() const override;

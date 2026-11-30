@@ -20,11 +20,13 @@
 namespace duckdb {
 class AttachedDatabase;
 class ClientContext;
+class SecretManager;
+class SecretStorage;
 struct DatabaseModificationType;
 class Transaction;
-// Start Anybase changes
+//begin Anybase changes
 struct CommitHLC;
-// End Anybase changes
+//end Anybase changes
 
 enum class TransactionState { UNCOMMITTED, COMMITTED, ROLLED_BACK };
 
@@ -42,6 +44,7 @@ class MetaTransaction {
 public:
 	DUCKDB_API MetaTransaction(ClientContext &context, timestamp_t start_timestamp,
 	                           transaction_t global_transaction_id);
+	DUCKDB_API ~MetaTransaction();
 
 	ClientContext &context;
 	//! The timestamp when the transaction started
@@ -80,12 +83,14 @@ public:
 	const vector<reference<AttachedDatabase>> &OpenedTransactions() const {
 		return all_transactions;
 	}
-	optional_ptr<AttachedDatabase> GetReferencedDatabase(const string &name);
-	shared_ptr<AttachedDatabase> GetReferencedDatabaseOwning(const string &name);
+	optional_ptr<AttachedDatabase> GetReferencedDatabase(const Identifier &name);
+	shared_ptr<AttachedDatabase> GetReferencedDatabaseOwning(const Identifier &name);
 	AttachedDatabase &UseDatabase(shared_ptr<AttachedDatabase> &database);
 	void DetachDatabase(AttachedDatabase &database);
 
 private:
+	friend class SecretManager;
+
 	//! Lock to prevent all_transactions and transactions from getting out of sync.
 	mutex lock;
 	//! The set of active transactions for each database.
@@ -101,18 +106,17 @@ private:
 	//! The set of used (referenced) databases.
 	reference_map_t<AttachedDatabase, shared_ptr<AttachedDatabase>> referenced_databases;
 	//! Map of name -> database for databases that are in-use by this transaction.
-	case_insensitive_map_t<reference<AttachedDatabase>> used_databases;
-
-// start Anybase changes
+	identifier_map_t<reference<AttachedDatabase>> used_databases;
+	//! Secrets that only live for the duration of this transaction.
+	unique_ptr<SecretStorage> transaction_secret_storage;
+//begin Anybase changes
 public:
 	ErrorData Commit(CommitHLC *out_commit_hlc);
-	DUCKDB_API MetaTransaction(ClientContext &context, timestamp_t start_timestamp,
-	transaction_t global_transaction_id,
-	timestamp_t meta_start,
-	transaction_t meta_transaction_id);
+	DUCKDB_API MetaTransaction(ClientContext &context, timestamp_t start_timestamp, transaction_t global_transaction_id,
+	                           timestamp_t meta_start, transaction_t meta_transaction_id);
 	timestamp_t meta_start_timestamp = timestamp_t(0);
 	transaction_t meta_global_transaction_id = 0;
-// end Anybase changes
+//end Anybase changes
 };
 
 } // namespace duckdb

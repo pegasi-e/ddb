@@ -13,7 +13,7 @@
 #include "duckdb/common/perfect_map_set.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/common/vector.hpp"
-#include "duckdb/storage/buffer_manager.hpp"
+#include "duckdb/storage/buffer/buffer_handle.hpp"
 #include "duckdb/common/arena_containers/arena_vector.hpp"
 
 namespace duckdb {
@@ -159,8 +159,12 @@ public:
 	idx_t ChunkCount() const;
 	//! The size (in bytes) of this segment
 	idx_t SizeInBytes() const;
+	//! The heap bytes used by the rows of a chunk (fixed-size layouts have no heap)
+	idx_t ChunkHeapSize(idx_t chunk_idx) const;
 	//! Unpins all held pins
 	void Unpin();
+	//! Reset this segment for reuse, clearing chunk metadata while keeping the segment object alive
+	void Reset();
 
 	//! Verify counts of the chunks in this segment
 	void Verify() const;

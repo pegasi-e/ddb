@@ -1,3 +1,4 @@
+//begin Anybase changes
 #pragma once
 
 #include "duckdb/common/mutex.hpp"
@@ -17,7 +18,7 @@ private:
 	static transaction_t timestamp;
 	static mutex timestamp_lock;
 	static void ClockGetTimeMonotonic(struct timespec *tv);
-
 };
 
 } // namespace duckdb
+//end Anybase changes

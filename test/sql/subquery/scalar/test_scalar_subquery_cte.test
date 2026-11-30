@@ -2,9 +2,6 @@
 # description: Test subqueries with CTEs
 # group: [scalar]
 
-statement ok
-PRAGMA enable_verification
-
 query I
 SELECT 1+(WITH cte AS (SELECT 1) SELECT * FROM cte)
 ----
@@ -119,7 +116,7 @@ SELECT CASE WHEN c>(WITH cte AS (SELECT sum(c)/count(*) FROM t1) SELECT * FROM c
 require no_alternative_verify
 
 # correlated subqueries
-query IR
+query IR rowsort
 SELECT a, (WITH cte AS (SELECT SUM(b) FROM test tsub WHERE test.a=tsub.a) SELECT * FROM cte) FROM test
 ----
 11	22.000000

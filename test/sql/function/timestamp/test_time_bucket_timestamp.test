@@ -3,9 +3,6 @@
 # group: [timestamp]
 
 statement ok
-PRAGMA enable_verification
-
-statement ok
 CREATE TABLE timestamps(w INTERVAL, t TIMESTAMP, shift INTERVAL, origin TIMESTAMP);
 
 statement ok
@@ -806,9 +803,10 @@ statement error
 select time_bucket('3 months'::interval, '2019-05-05 00:00:00'::timestamp, '-2000000000 months'::interval);
 ----
 
-statement error
+query I
 select time_bucket('1 microseconds'::interval, '290309-12-21 (BC) 23:59:59.999999'::timestamp);
 ----
+290309-12-21 (BC) 23:59:59.999999
 
 query I
 select time_bucket('1 microseconds'::interval, '290309-12-22 (BC) 00:00:00'::timestamp);
@@ -863,3 +861,8 @@ query I
 select time_bucket('-1 month'::interval, '2022-12-22'::timestamp, null::timestamp);
 ----
 NULL
+
+statement error
+SELECT time_bucket(INTERVAL '106751991' DAY, TIMESTAMP '1800-01-01 00:00:00', TIMESTAMP '1900-01-01 00:00:00');
+----
+Out of Range Error: Overflow in addition

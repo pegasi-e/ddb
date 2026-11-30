@@ -9,14 +9,13 @@
 #pragma once
 
 #include "duckdb/common/types.hpp"
+#include "duckdb/common/types/datetime.hpp"
+#include "duckdb/common/types/timestamp_base.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 
 namespace duckdb {
 
-struct dtime_t;     // NOLINT: literal casing
-struct date_t;      // NOLINT: literal casing
-struct dtime_tz_t;  // NOLINT: literal casing
-struct timestamp_t; // NOLINT: literal casing
+struct date_t; // NOLINT: literal casing
 struct TimestampComponents;
 
 class Serializer;
@@ -51,6 +50,13 @@ struct interval_t { // NOLINT
 		return !(*this == right);
 	}
 
+	//! True when the raw (months, days, micros) fields are identical, without normalizing first. Unlike operator==
+	//! (which falls back to a normalized comparison, so INTERVAL 1 MONTH == INTERVAL 30 DAY), this is a strict
+	//! field-wise test: two intervals that are only equal after normalization are not the same here.
+	inline bool SameFields(const interval_t &right) const {
+		return months == right.months && days == right.days && micros == right.micros;
+	}
+
 	inline bool operator>(const interval_t &right) const {
 		const auto &left = *this;
 		int64_t lmonths, ldays, lmicros;
@@ -81,6 +87,10 @@ struct interval_t { // NOLINT
 
 	inline bool operator>=(const interval_t &right) const {
 		return !(*this < right);
+	}
+
+	inline bool IsFinite() const {
+		return true;
 	}
 
 	// Serialization
@@ -153,6 +163,9 @@ public:
 
 	//! Returns the exact difference between two timestamps (days and seconds)
 	static interval_t GetDifference(timestamp_t timestamp_1, timestamp_t timestamp_2);
+	//! Returns the number of whole units of micros_per_unit from start_us to end_us, also when their difference in
+	//! microseconds does not fit an int64
+	DUCKDB_API static int64_t GetDifferenceInUnits(int64_t start_us, int64_t end_us, int64_t micros_per_unit);
 
 	//! Returns the inverted interval
 	static interval_t Invert(interval_t interval);
@@ -161,6 +174,14 @@ public:
 	static date_t Add(date_t left, interval_t right);
 	//! Add an interval to a timestamp
 	static timestamp_t Add(timestamp_t left, interval_t right);
+	//! Add an interval to a timestamp(ns)
+	static timestamp_ns_t Add(timestamp_ns_t left, interval_t right);
+	//! Add an interval to a date, returns false instead of throwing if the result is out of range
+	static bool TryAdd(date_t left, interval_t right, date_t &result);
+	//! Add an interval to a timestamp, returns false instead of throwing if the result is out of range
+	static bool TryAdd(timestamp_t left, interval_t right, timestamp_t &result);
+	//! Add an interval to a timestamp(ns), returns false instead of throwing if the result is out of range
+	static bool TryAdd(timestamp_ns_t left, interval_t right, timestamp_ns_t &result);
 	//! Add an interval to a time. In case the time overflows or underflows, modify the date by the overflow.
 	//! For example if we go from 23:00 to 02:00, we add a day to the date
 	static dtime_t Add(dtime_t left, interval_t right, date_t &date);
@@ -178,15 +199,24 @@ public:
 void interval_t::Normalize(int64_t &months, int64_t &days, int64_t &micros) const {
 	auto &input = *this;
 
-	//  Carry left
+	//  Carry left, borrowing so that the remainders are never negative.
+	//  Truncating division would leave e.g. 1 month -4 days unnormalized, which then compares above 26 days.
 	micros = input.micros;
 	int64_t carry_days = micros / Interval::MICROS_PER_DAY;
 	micros -= carry_days * Interval::MICROS_PER_DAY;
+	if (micros < 0) {
+		--carry_days;
+		micros += Interval::MICROS_PER_DAY;
+	}
 
 	days = input.days;
 	days += carry_days;
 	int64_t carry_months = days / Interval::DAYS_PER_MONTH;
 	days -= carry_months * Interval::DAYS_PER_MONTH;
+	if (days < 0) {
+		--carry_months;
+		days += Interval::DAYS_PER_MONTH;
+	}
 
 	months = input.months;
 	months += carry_months;
@@ -195,12 +225,23 @@ void interval_t::Normalize(int64_t &months, int64_t &days, int64_t &micros) cons
 void interval_t::Borrow(const int64_t msf, int64_t &lsf, int32_t &f, const int64_t scale) {
 	if (msf > NumericLimits<int32_t>::Maximum()) {
 		f = NumericLimits<int32_t>::Maximum();
-		lsf += (msf - f) * scale;
 	} else if (msf < NumericLimits<int32_t>::Minimum()) {
 		f = NumericLimits<int32_t>::Minimum();
-		lsf += (msf - f) * scale;
 	} else {
 		f = UnsafeNumericCast<int32_t>(msf);
+		return;
+	}
+
+	//	The borrowed amount is not always representable, so saturate instead of overflowing.
+	//	Normalize leaves lsf in [0, scale), so the headroom below keeps the addition in range as well.
+	const int64_t remainder = msf - f;
+	const int64_t max_units = NumericLimits<int64_t>::Maximum() / scale - 1;
+	if (remainder > max_units) {
+		lsf = NumericLimits<int64_t>::Maximum();
+	} else if (remainder < -max_units) {
+		lsf = NumericLimits<int64_t>::Minimum();
+	} else {
+		lsf += remainder * scale;
 	}
 }
 

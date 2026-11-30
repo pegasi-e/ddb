@@ -35,12 +35,12 @@
 #undef MoveFile
 #endif
 
-// start Anybase changes
+//begin Anybase changes
 #ifdef CopyFile
 #undef CopyFile
 #endif
-// end Anybase changes
 
+//end Anybase changes
 #ifdef RemoveDirectory
 #undef RemoveDirectory
 #endif
@@ -51,6 +51,14 @@
 
 #ifdef interface
 #undef interface
+#endif
+
+#ifdef OPTIONAL
+#undef OPTIONAL
+#endif
+
+#ifdef LIST
+#undef LIST
 #endif
 
 #ifdef DELETE

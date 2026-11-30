@@ -1,3 +1,4 @@
+//begin Anybase changes
 #include "duckdb/transaction/timestamp_manager.hpp"
 
 #include <algorithm>
@@ -24,31 +25,28 @@ mutex TimestampManager::timestamp_lock;
  */
 
 #ifndef WIN32_LEAN_AND_MEAN
-	#define WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
 #undef max
 #undef min
 #define MS_PER_SEC 1000ULL // MS = milliseconds
-#define US_PER_MS 1000ULL  // US = microseconds
+#define US_PER_MS  1000ULL // US = microseconds
 #define HNS_PER_US 10ULL   // HNS = hundred-nanoseconds (e.g., 1 hns = 100 ns)
-#define NS_PER_US 1000ULL
+#define NS_PER_US  1000ULL
 
 #define HNS_PER_SEC (MS_PER_SEC * US_PER_MS * HNS_PER_US)
-#define NS_PER_HNS (100ULL) // NS = nanoseconds
-#define NS_PER_SEC (MS_PER_SEC * US_PER_MS * NS_PER_US)
+#define NS_PER_HNS  (100ULL) // NS = nanoseconds
+#define NS_PER_SEC  (MS_PER_SEC * US_PER_MS * NS_PER_US)
 
 // https://stackoverflow.com/questions/5404277/porting-clock-gettime-to-windows
-void TimestampManager::ClockGetTimeMonotonic(struct timespec *tv)
-{
+void TimestampManager::ClockGetTimeMonotonic(struct timespec *tv) {
 	static LARGE_INTEGER ticksPerSec;
 	LARGE_INTEGER ticks;
 
-	if (!ticksPerSec.QuadPart)
-	{
+	if (!ticksPerSec.QuadPart) {
 		QueryPerformanceFrequency(&ticksPerSec);
-		if (!ticksPerSec.QuadPart)
-		{
+		if (!ticksPerSec.QuadPart) {
 			errno = ENOTSUP;
 			fprintf(stderr, "clock_gettime_monotonic: QueryPerformanceFrequency failed\n");
 			exit(-1);
@@ -72,7 +70,7 @@ transaction_t TimestampManager::GetHLCTimestamp() {
 	struct timespec ts;
 	lock_guard<mutex> lock(timestamp_lock);
 	TimestampManager::ClockGetTimeMonotonic(&ts);
-	uint64_t ns = ((uint64_t) ts.tv_sec * BILLION) + (uint64_t) ts.tv_nsec;
+	uint64_t ns = ((uint64_t)ts.tv_sec * BILLION) + (uint64_t)ts.tv_nsec;
 	uint64_t pt = ns & PHYSICAL_TIME_MASK;
 	uint32_t rb = ns & PHYSICAL_TIME_ROUNDUP_BIT;
 	if (rb) {
@@ -97,7 +95,7 @@ void TimestampManager::SetHLCTimestamp(transaction_t message_ts) {
 	struct timespec ts;
 	lock_guard<mutex> lock(timestamp_lock);
 	TimestampManager::ClockGetTimeMonotonic(&ts);
-	uint64_t ns = ((uint64_t) ts.tv_sec * BILLION) + (uint64_t) ts.tv_nsec;
+	uint64_t ns = ((uint64_t)ts.tv_sec * BILLION) + (uint64_t)ts.tv_nsec;
 	uint64_t pt = ns & PHYSICAL_TIME_MASK;
 	uint32_t rb = ns & PHYSICAL_TIME_ROUNDUP_BIT;
 	if (rb) {
@@ -128,3 +126,4 @@ void TimestampManager::SetHLCTimestamp(transaction_t message_ts) {
 #ifdef __clang__
 #pragma clang diagnostic pop
 #endif
+//end Anybase changes

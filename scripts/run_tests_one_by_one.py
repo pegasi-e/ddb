@@ -1,3 +1,4 @@
+# //begin Anybase changes
 import argparse
 import sys
 import subprocess
@@ -330,3 +331,4 @@ if summarize_failures and len(error_container):
         print(error["stderr"])
 
 exit(1)
+# //end Anybase changes

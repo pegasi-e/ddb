@@ -1,20 +1,18 @@
 #include "duckdb/parallel/task_scheduler.hpp"
 
-#include "duckdb/common/chrono.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/numeric_utils.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/main/settings.hpp"
+#include "duckdb/parallel/task_scheduler_pool.hpp"
+#include "duckdb/parallel/task_scheduler_queue.hpp"
 #include "duckdb/storage/block_allocator.hpp"
 #ifndef DUCKDB_NO_THREADS
 #include "concurrentqueue.h"
 #include "duckdb/common/thread.hpp"
-#include "lightweightsemaphore.h"
 
 #include <thread>
-#else
-#include <queue>
 #endif
 
 #if defined(_WIN32)
@@ -28,214 +26,21 @@
 #endif
 
 namespace duckdb {
-struct SchedulerThread {
-#ifndef DUCKDB_NO_THREADS
-	explicit SchedulerThread(unique_ptr<thread> thread_p) : internal_thread(std::move(thread_p)) {
+
+TaskScheduler::TaskScheduler(DatabaseInstance &db) : db(db) {
+	for (uint8_t i = 0; i < TASK_SCHEDULER_TYPE_COUNT; i++) {
+		pools[i] = make_uniq<TaskSchedulerPool>(db, static_cast<TaskSchedulerType>(i));
+		queues[i] = make_uniq<TaskSchedulerQueue>(static_cast<TaskSchedulerType>(i));
 	}
-
-	unique_ptr<thread> internal_thread;
-#endif
-};
-
-#ifndef DUCKDB_NO_THREADS
-typedef duckdb_moodycamel::ConcurrentQueue<shared_ptr<Task>> concurrent_queue_t;
-typedef duckdb_moodycamel::LightweightSemaphore lightweight_semaphore_t;
-
-struct ConcurrentQueue {
-	ConcurrentQueue() : tasks_in_queue(0) {
-	}
-
-	lightweight_semaphore_t semaphore;
-
-	void Enqueue(ProducerToken &token, shared_ptr<Task> task);
-	void EnqueueBulk(ProducerToken &token, vector<shared_ptr<Task>> &tasks);
-	bool DequeueFromProducer(ProducerToken &token, shared_ptr<Task> &task);
-	bool Dequeue(shared_ptr<Task> &task);
-	idx_t GetTasksInQueue() const;
-	idx_t GetApproxSize() const;
-	idx_t GetProducerCount() const;
-	idx_t GetTaskCountForProducer(ProducerToken &token) const;
-	concurrent_queue_t &GetQueue() {
-		return q;
-	}
-
-private:
-	concurrent_queue_t q;
-	atomic<idx_t> tasks_in_queue;
-};
-
-struct QueueProducerToken {
-	explicit QueueProducerToken(ConcurrentQueue &queue) : queue_token(queue.GetQueue()) {
-	}
-
-	duckdb_moodycamel::ProducerToken queue_token;
-};
-
-void ConcurrentQueue::Enqueue(ProducerToken &token, shared_ptr<Task> task) {
-	lock_guard<mutex> producer_lock(token.producer_lock);
-	task->token = token;
-	if (q.enqueue(token.token->queue_token, std::move(task))) {
-		++tasks_in_queue;
-		semaphore.signal();
-	} else {
-		throw InternalException("Could not schedule task!");
-	}
-}
-
-void ConcurrentQueue::EnqueueBulk(ProducerToken &token, vector<shared_ptr<Task>> &tasks) {
-	typedef std::make_signed<std::size_t>::type ssize_t;
-	lock_guard<mutex> producer_lock(token.producer_lock);
-	for (auto &task : tasks) {
-		task->token = token;
-	}
-	if (q.enqueue_bulk(token.token->queue_token, std::make_move_iterator(tasks.begin()), tasks.size())) {
-		tasks_in_queue += tasks.size();
-		semaphore.signal(NumericCast<ssize_t>(tasks.size()));
-	} else {
-		throw InternalException("Could not schedule tasks!");
-	}
-}
-
-bool ConcurrentQueue::DequeueFromProducer(ProducerToken &token, shared_ptr<Task> &task) {
-	lock_guard<mutex> producer_lock(token.producer_lock);
-	if (!q.try_dequeue_from_producer(token.token->queue_token, task)) {
-		return false;
-	}
-	--tasks_in_queue;
-	return true;
-}
-
-bool ConcurrentQueue::Dequeue(shared_ptr<Task> &task) {
-	if (!q.try_dequeue(task)) {
-		return false;
-	}
-	--tasks_in_queue;
-	return true;
-}
-
-idx_t ConcurrentQueue::GetTasksInQueue() const {
-	return tasks_in_queue;
-}
-idx_t ConcurrentQueue::GetApproxSize() const {
-	return q.size_approx();
-}
-idx_t ConcurrentQueue::GetProducerCount() const {
-	return q.size_producers_approx();
-}
-
-idx_t ConcurrentQueue::GetTaskCountForProducer(ProducerToken &token) const {
-	lock_guard<mutex> producer_lock(token.producer_lock);
-	return q.size_producer_approx(token.token->queue_token);
-}
-
-#else
-struct ConcurrentQueue {
-	reference_map_t<QueueProducerToken, std::queue<shared_ptr<Task>>> q;
-	mutable mutex qlock;
-
-	void Enqueue(ProducerToken &token, shared_ptr<Task> task);
-	void EnqueueBulk(ProducerToken &token, vector<shared_ptr<Task>> &tasks);
-	bool DequeueFromProducer(ProducerToken &token, shared_ptr<Task> &task);
-	bool Dequeue(shared_ptr<Task> &task);
-	idx_t GetTasksInQueue() const;
-	idx_t GetApproxSize() const;
-	idx_t GetProducerCount() const;
-	idx_t GetTaskCountForProducer(ProducerToken &token) const;
-};
-
-void ConcurrentQueue::Enqueue(ProducerToken &token, shared_ptr<Task> task) {
-	lock_guard<mutex> lock(qlock);
-	task->token = token;
-	q[std::ref(*token.token)].push(std::move(task));
-}
-
-void ConcurrentQueue::EnqueueBulk(ProducerToken &token, vector<shared_ptr<Task>> &tasks) {
-	lock_guard<mutex> lock(qlock);
-	for (auto &task : tasks) {
-		task->token = token;
-		q[std::ref(*token.token)].push(std::move(task));
-	}
-}
-
-bool ConcurrentQueue::DequeueFromProducer(ProducerToken &token, shared_ptr<Task> &task) {
-	lock_guard<mutex> lock(qlock);
-	D_ASSERT(!q.empty());
-
-	const auto it = q.find(std::ref(*token.token));
-	if (it == q.end() || it->second.empty()) {
-		return false;
-	}
-
-	task = std::move(it->second.front());
-	it->second.pop();
-
-	return true;
-}
-
-bool ConcurrentQueue::Dequeue(shared_ptr<Task> &task) {
-	throw InternalException("Global dequeue not supported for no threads queue");
-}
-
-idx_t ConcurrentQueue::GetTasksInQueue() const {
-	lock_guard<mutex> lock(qlock);
-	idx_t task_count = 0;
-	for (auto &producer : q) {
-		task_count += producer.second.size();
-	}
-	return task_count;
-}
-
-idx_t ConcurrentQueue::GetApproxSize() const {
-	return GetTasksInQueue();
-}
-
-idx_t ConcurrentQueue::GetProducerCount() const {
-	lock_guard<mutex> lock(qlock);
-	return q.size();
-}
-
-idx_t ConcurrentQueue::GetTaskCountForProducer(ProducerToken &token) const {
-	lock_guard<mutex> lock(qlock);
-	const auto it = q.find(std::ref(*token.token));
-	if (it == q.end()) {
-		return 0;
-	}
-	return it->second.size();
-}
-
-struct QueueProducerToken {
-	explicit QueueProducerToken(ConcurrentQueue &queue) : queue(&queue) {
-	}
-
-	~QueueProducerToken() {
-		lock_guard<mutex> lock(queue->qlock);
-		queue->q.erase(*this);
-	}
-
-private:
-	ConcurrentQueue *queue;
-};
-#endif
-
-ProducerToken::ProducerToken(TaskScheduler &scheduler, unique_ptr<QueueProducerToken> token)
-    : scheduler(scheduler), token(std::move(token)) {
-}
-
-ProducerToken::~ProducerToken() {
-}
-
-TaskScheduler::TaskScheduler(DatabaseInstance &db)
-    : db(db), queue(make_uniq<ConcurrentQueue>()),
-      allocator_flush_threshold(db.config.options.allocator_flush_threshold),
-      allocator_background_threads(Settings::Get<AllocatorBackgroundThreadsSetting>(db)), requested_thread_count(0),
-      current_thread_count(1) {
-	SetAllocatorBackgroundThreads(allocator_background_threads);
 }
 
 TaskScheduler::~TaskScheduler() {
 #ifndef DUCKDB_NO_THREADS
 	try {
-		RelaunchThreadsInternal(0, true);
+		for (auto &pool : pools) {
+			pool->RelaunchThreads(*this, true);
+		}
+		BlockAllocator::Get(db).FlushAll();
 	} catch (...) {
 		// nothing we can do in the destructor if this fails
 	}
@@ -243,7 +48,7 @@ TaskScheduler::~TaskScheduler() {
 }
 
 TaskScheduler &TaskScheduler::GetScheduler(ClientContext &context) {
-	return TaskScheduler::GetScheduler(DatabaseInstance::GetDatabase(context));
+	return GetScheduler(DatabaseInstance::GetDatabase(context));
 }
 
 TaskScheduler &TaskScheduler::GetScheduler(DatabaseInstance &db) {
@@ -251,86 +56,235 @@ TaskScheduler &TaskScheduler::GetScheduler(DatabaseInstance &db) {
 }
 
 unique_ptr<ProducerToken> TaskScheduler::CreateProducer() {
-	auto token = make_uniq<QueueProducerToken>(*queue);
-	return make_uniq<ProducerToken>(*this, std::move(token));
+	return make_uniq<ProducerToken>(queues);
 }
 
 void TaskScheduler::ScheduleTask(ProducerToken &token, shared_ptr<Task> task) {
-	// Enqueue a task for the given producer token and signal any sleeping threads
-	queue->Enqueue(token, std::move(task));
+	ScheduleTask(token, std::move(task), TaskSchedulerType::REGULAR);
 }
 
 void TaskScheduler::ScheduleTasks(ProducerToken &producer, vector<shared_ptr<Task>> &tasks) {
-	queue->EnqueueBulk(producer, tasks);
+	ScheduleTasks(producer, tasks, TaskSchedulerType::REGULAR);
 }
 
 bool TaskScheduler::GetTaskFromProducer(ProducerToken &token, shared_ptr<Task> &task) {
-	return queue->DequeueFromProducer(token, task);
+	const annotated_lock_guard<annotated_mutex> lock(token.producer_lock);
+	return GetTaskFromProducerLocked(token, task);
+}
+
+bool TaskScheduler::GetTaskFromProducerLocked(ProducerToken &token, shared_ptr<Task> &task) {
+	for (auto &queue : queues) {
+		if (queue->DequeueFromProducerLocked(token, task)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+TaskSchedulerPool &TaskScheduler::GetPool(TaskSchedulerType pool_type) {
+	return *pools[static_cast<uint8_t>(pool_type)];
+}
+
+TaskSchedulerQueue &TaskScheduler::GetQueue(TaskSchedulerType pool_type) const {
+	return *queues[static_cast<uint8_t>(pool_type)];
+}
+
+void TaskScheduler::SetThreadsInternal(TaskSchedulerType pool_type, idx_t n) {
+	GetPool(pool_type).SetThreads(n);
+}
+
+void TaskScheduler::ScheduleTask(ProducerToken &token, shared_ptr<Task> task, TaskSchedulerType pool_type) {
+	GetQueue(pool_type).Enqueue(token, std::move(task));
+	SignalForTaskType(pool_type, 1);
+}
+
+void TaskScheduler::ScheduleTasks(ProducerToken &producer, vector<shared_ptr<Task>> &tasks,
+                                  TaskSchedulerType pool_type) {
+	GetQueue(pool_type).EnqueueBulk(producer, tasks);
+	SignalForTaskType(pool_type, tasks.size());
+}
+
+bool TaskScheduler::GetTaskInternal(ConsumerToken &consumer, shared_ptr<Task> &task) {
+	for (auto &queue : queues) {
+		if (queue->Dequeue(consumer, task)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 void TaskScheduler::ExecuteForever(atomic<bool> *marker) {
-#ifndef DUCKDB_NO_THREADS
-	static constexpr const int64_t INITIAL_FLUSH_WAIT = 500000; // initial wait time of 0.5s (in mus) before flushing
+	ExecuteForever(marker, TaskSchedulerType::REGULAR);
+}
 
-	const auto &block_allocator = BlockAllocator::Get(db);
-	const auto &config = DBConfig::GetConfig(db);
-
+//! The task a worker thread took from a queue. It stays here until the worker is done with it, so that an exception
+//! in the bookkeeping of the worker neither loses the task nor runs it twice
+struct TaskScheduler::WorkerTask {
 	shared_ptr<Task> task;
-	// loop until the marker is set to false
-	while (*marker) {
-		if (!block_allocator.SupportsFlush()) {
-			// allocator can't flush, just start an untimed wait
-			queue->semaphore.wait();
-		} else if (!queue->semaphore.wait(INITIAL_FLUSH_WAIT)) {
-			// allocator can flush, we flush this threads outstanding allocations after it was idle for 0.5s
-			block_allocator.ThreadFlush(allocator_background_threads, allocator_flush_threshold,
-			                            NumericCast<idx_t>(requested_thread_count.load()));
-			auto decay_delay = Allocator::DecayDelay();
-			if (!decay_delay.IsValid()) {
-				// no decay delay specified - just wait
-				queue->semaphore.wait();
-			} else {
-				if (!queue->semaphore.wait(UnsafeNumericCast<int64_t>(decay_delay.GetIndex()) * 1000000 -
-				                           INITIAL_FLUSH_WAIT)) {
-					// in total, the thread was idle for the entire decay delay (note: seconds converted to mus)
-					// mark it as idle and start an untimed wait
-					Allocator::ThreadIdle();
-					queue->semaphore.wait();
-				}
-			}
-		}
-		if (queue->Dequeue(task)) {
-			auto process_mode = TaskExecutionMode::PROCESS_ALL;
+	//! The queue the task came from
+	optional_ptr<TaskSchedulerQueue> queue;
+	//! Whether the worker tried to read the execution mode, the task runs in the default mode when that threw
+	bool read_mode = false;
+	//! Whether the task is running, and whether it ran with the given result
+	bool executing = false;
+	bool executed = false;
+	TaskExecutionResult result = TaskExecutionResult::TASK_FINISHED;
+	//! How often the worker retried the task after an exception
+	idx_t retries = 0;
+};
+
+bool TaskScheduler::TryDequeueTask(TaskSchedulerQueue &queue, ConsumerToken &consumer, WorkerTask &worker_task) {
+	if (queue.Dequeue(consumer, worker_task.task)) {
+		worker_task.queue = queue;
+		return true;
+	}
+
+	if (queue.GetTasksInQueue() > 0) {
+		// failed to dequeue but there are still tasks remaining - signal again to retry
+		SignalForTaskType(queue.GetPoolType(), 1);
+	}
+	return false;
+}
+
+//! Runs the task unless it ran already, then reschedules or releases it. After an exception outside of the task
+//! itself, the worker calls this again for the same task, and it continues where it stopped
+void TaskScheduler::ProcessTask(const DBConfig &config, WorkerTask &worker_task) {
+	auto &task = worker_task.task;
+	if (!worker_task.executed) {
+		auto process_mode = TaskExecutionMode::PROCESS_ALL;
+		if (!worker_task.read_mode) {
+			worker_task.read_mode = true;
 			if (Settings::Get<SchedulerProcessPartialSetting>(config)) {
 				process_mode = TaskExecutionMode::PROCESS_PARTIAL;
 			}
-			auto execute_result = task->Execute(process_mode);
-
-			switch (execute_result) {
-			case TaskExecutionResult::TASK_FINISHED:
-			case TaskExecutionResult::TASK_ERROR:
-				task.reset();
-				break;
-			case TaskExecutionResult::TASK_NOT_FINISHED: {
-				// task is not finished - reschedule immediately
-				auto &token = *task->token;
-				queue->Enqueue(token, std::move(task));
-				break;
-			}
-			case TaskExecutionResult::TASK_BLOCKED:
-				task->Deschedule();
-				task.reset();
-				break;
-			}
-		} else if (queue->GetTasksInQueue() > 0) {
-			// failed to dequeue but there are still tasks remaining - signal again to retry
-			queue->semaphore.signal(1);
 		}
+		worker_task.executing = true;
+		worker_task.result = task->Execute(process_mode);
+		worker_task.executing = false;
+		worker_task.executed = true;
 	}
-	// this thread will exit, flush all of its outstanding allocations
+
+	switch (worker_task.result) {
+	case TaskExecutionResult::TASK_FINISHED:
+	case TaskExecutionResult::TASK_ERROR:
+		break;
+	case TaskExecutionResult::TASK_NOT_FINISHED:
+		// task is not finished - reschedule immediately
+		// neither the queue nor the signal throws once the task is enqueued, so a retry never enqueues it twice
+		ScheduleTask(*task->token, task, worker_task.queue->GetPoolType());
+		break;
+	case TaskExecutionResult::TASK_BLOCKED:
+		task->Deschedule();
+		break;
+	}
+	worker_task = WorkerTask();
+}
+
+void TaskScheduler::ExecuteForever(atomic<bool> *marker, const TaskSchedulerType pool_type) {
+#ifndef DUCKDB_NO_THREADS
+	static constexpr int64_t INITIAL_FLUSH_WAIT = 500000; // initial wait time of 0.5s (in mus) before flushing
+	static constexpr int64_t RETRY_WAIT = 10000;    // wait time of 10ms (in mus) before retrying after an exception
+	static constexpr idx_t MAX_TASK_RETRIES = 1000; // retries of the held task, about 10s, before rethrowing
+
+	const auto &block_allocator = BlockAllocator::Get(db);
+	const auto &config = DBConfig::GetConfig(db);
+	auto &pool = GetPool(pool_type);
+
+	// Only a thread that ran a task since its last flush has allocations to flush, both blocks and the jemalloc cache
+	// of the allocator, so other threads skip the flush and leave the trim of the system heap to the threads that ran
+	// tasks. Reading the settings would be the first use of their thread_local cache in a thread that never ran one,
+	// and glibc ends the process when it cannot allocate the registration of a thread_local destructor
+	bool flush_pending = false;
+	bool ran_task = false;
+
+	unique_ptr<ConsumerToken> consumer;
+	WorkerTask worker_task;
+
+	// An exception that leaves this thread ends the process. When the bookkeeping of the thread throws, for example
+	// because it cannot allocate, the thread waits and continues where it was, with the task it holds, up to
+	// MAX_TASK_RETRIES times
+	while (true) {
+		try {
+			if (!consumer) {
+				consumer = make_uniq<ConsumerToken>(queues);
+			}
+			// loop until the marker is set to false, and the task this thread holds is done
+			while (*marker || worker_task.task) {
+				if (worker_task.task) {
+					// an exception interrupted the task this thread holds, finish it before taking another one
+					ProcessTask(config, worker_task);
+					continue;
+				}
+				if (!block_allocator.SupportsFlush()) {
+					// allocator can't flush, just start an untimed wait
+					pool.Wait();
+				} else if (!pool.Wait(INITIAL_FLUSH_WAIT)) {
+					// allocator can flush, we flush this threads outstanding allocations after it was idle for 0.5s
+					if (flush_pending) {
+						block_allocator.ThreadFlush(
+						    Settings::Get<AllocatorBackgroundThreadsSetting>(db),
+						    StringUtil::ParseFormattedBytes(Settings::Get<AllocatorFlushThresholdSetting>(db)),
+						    GetPool(TaskSchedulerType::REGULAR).NumberOfThreads());
+						flush_pending = false;
+					}
+					auto decay_delay = Allocator::DecayDelay();
+					if (!decay_delay.IsValid()) {
+						// no decay delay specified - just wait
+						pool.Wait();
+					} else {
+						if (!pool.Wait(UnsafeNumericCast<int64_t>(decay_delay.GetIndex()) * 1000000 -
+						               INITIAL_FLUSH_WAIT)) {
+							// in total, the thread was idle for the entire decay delay (note: seconds converted to mus)
+							// mark it as idle and start an untimed wait
+							Allocator::ThreadIdle();
+							pool.Wait();
+						}
+					}
+				}
+
+				if (pool_type == TaskSchedulerType::REGULAR) {
+					// Regular thread pool picks up tasks from all pools
+					for (auto &queue : queues) {
+						if (TryDequeueTask(*queue, *consumer, worker_task)) {
+							break;
+						}
+					}
+				} else {
+					TryDequeueTask(GetQueue(pool_type), *consumer, worker_task);
+				}
+				if (worker_task.task) {
+					flush_pending = ran_task = true;
+					ProcessTask(config, worker_task);
+				}
+			}
+			// this thread will exit, flush all of its outstanding allocations
+			if (ran_task && block_allocator.SupportsFlush()) {
+				block_allocator.ThreadFlush(Settings::Get<AllocatorBackgroundThreadsSetting>(db), 0,
+				                            GetPool(TaskSchedulerType::REGULAR).NumberOfThreads());
+			}
+			break;
+		} catch (...) {
+			if (worker_task.executing) {
+				// the task could not report its own error, so it can neither be dropped nor run again
+				throw;
+			}
+			if (worker_task.task && ++worker_task.retries > MAX_TASK_RETRIES) {
+				// a step that keeps failing would hold this thread and whoever waits for the task forever
+				throw;
+			}
+			if (!*marker && !worker_task.task) {
+				// the flush at exit only gives memory back, so the thread exits without it
+				break;
+			}
+		}
+		std::this_thread::sleep_for(std::chrono::microseconds(RETRY_WAIT));
+	}
 	if (block_allocator.SupportsFlush()) {
-		block_allocator.ThreadFlush(allocator_background_threads, 0, NumericCast<idx_t>(requested_thread_count.load()));
-		Allocator::ThreadIdle();
+		try {
+			Allocator::ThreadIdle();
+		} catch (...) {
+			// returning the memory of an exiting thread is best effort
+		}
 	}
 #else
 	throw NotImplementedException("DuckDB was compiled without threads! Background thread loop is not allowed.");
@@ -339,11 +293,12 @@ void TaskScheduler::ExecuteForever(atomic<bool> *marker) {
 
 idx_t TaskScheduler::ExecuteTasks(atomic<bool> *marker, idx_t max_tasks) {
 #ifndef DUCKDB_NO_THREADS
+	ConsumerToken consumer(queues);
 	idx_t completed_tasks = 0;
 	// loop until the marker is set to false
 	while (*marker && completed_tasks < max_tasks) {
 		shared_ptr<Task> task;
-		if (!queue->Dequeue(task)) {
+		if (!GetTaskInternal(consumer, task)) {
 			return completed_tasks;
 		}
 		auto execute_result = task->Execute(TaskExecutionMode::PROCESS_ALL);
@@ -370,10 +325,11 @@ idx_t TaskScheduler::ExecuteTasks(atomic<bool> *marker, idx_t max_tasks) {
 
 void TaskScheduler::ExecuteTasks(idx_t max_tasks) {
 #ifndef DUCKDB_NO_THREADS
+	ConsumerToken consumer(queues);
 	shared_ptr<Task> task;
 	for (idx_t i = 0; i < max_tasks; i++) {
-		queue->semaphore.wait(TASK_TIMEOUT_USECS);
-		if (!queue->Dequeue(task)) {
+		GetPool(TaskSchedulerType::REGULAR).Wait(TASK_TIMEOUT_USECS);
+		if (!GetTaskInternal(consumer, task)) {
 			return;
 		}
 		try {
@@ -399,26 +355,33 @@ void TaskScheduler::ExecuteTasks(idx_t max_tasks) {
 #endif
 }
 
-#ifndef DUCKDB_NO_THREADS
-static void ThreadExecuteTasks(TaskScheduler *scheduler, atomic<bool> *marker) {
-	scheduler->ExecuteForever(marker);
+idx_t TaskScheduler::NumberOfThreads() {
+	return GetPool(TaskSchedulerType::REGULAR).NumberOfThreads();
 }
-#endif
 
-int32_t TaskScheduler::NumberOfThreads() {
-	return current_thread_count.load();
+idx_t TaskScheduler::NumberOfAsyncThreads() {
+	return GetPool(TaskSchedulerType::ASYNC).NumberOfThreads();
 }
 
 idx_t TaskScheduler::GetNumberOfTasks() const {
-	return queue->GetTasksInQueue();
+	idx_t num_tasks = 0;
+	for (auto &queue : queues) {
+		num_tasks += queue->GetTasksInQueue();
+	}
+	return num_tasks;
 }
 
 idx_t TaskScheduler::GetProducerCount() const {
-	return queue->GetProducerCount();
+	// We always create a producer in all queues, so we can just get the producer count of the regular queue here
+	return GetQueue(TaskSchedulerType::REGULAR).GetProducerCount();
 }
 
 idx_t TaskScheduler::GetTaskCountForProducer(ProducerToken &token) const {
-	return queue->GetTaskCountForProducer(token);
+	idx_t task_count = 0;
+	for (uint8_t i = 0; i < TASK_SCHEDULER_TYPE_COUNT; i++) {
+		task_count += GetQueue(static_cast<TaskSchedulerType>(i)).GetTaskCountForProducer(token);
+	}
+	return task_count;
 }
 
 void TaskScheduler::SetThreads(idx_t total_threads, idx_t external_threads) {
@@ -435,23 +398,39 @@ void TaskScheduler::SetThreads(idx_t total_threads, idx_t external_threads) {
 		    "DuckDB was compiled without threads! Setting total_threads != external_threads is not allowed.");
 	}
 #endif
-	requested_thread_count = NumericCast<int32_t>(total_threads - external_threads);
+	SetThreadsInternal(TaskSchedulerType::REGULAR, total_threads - external_threads);
 }
 
-void TaskScheduler::SetAllocatorFlushTreshold(idx_t threshold) {
-	allocator_flush_threshold = threshold;
-}
-
-void TaskScheduler::SetAllocatorBackgroundThreads(bool enable) {
-	allocator_background_threads = enable;
-	Allocator::SetBackgroundThreads(enable);
+void TaskScheduler::SetAsyncThreads(idx_t n) {
+#ifdef DUCKDB_NO_THREADS
+	if (n != 0) {
+		throw NotImplementedException(
+		    "DuckDB was compiled without threads! Setting async threads != 0 is not allowed.");
+	}
+#endif
+	SetThreadsInternal(TaskSchedulerType::ASYNC, n);
 }
 
 void TaskScheduler::Signal(idx_t n) {
-#ifndef DUCKDB_NO_THREADS
-	typedef std::make_signed<std::size_t>::type ssize_t;
-	queue->semaphore.signal(NumericCast<ssize_t>(n));
-#endif
+	Signal(TaskSchedulerType::REGULAR, n);
+}
+
+void TaskScheduler::Signal(TaskSchedulerType pool_type, idx_t n) {
+	GetPool(pool_type).Signal(n);
+}
+
+void TaskScheduler::SignalAllPools(idx_t n) {
+	for (auto &pool : pools) {
+		pool->Signal(n);
+	}
+}
+
+void TaskScheduler::SignalForTaskType(TaskSchedulerType task_type, idx_t n) {
+	if (task_type == TaskSchedulerType::REGULAR) {
+		Signal(TaskSchedulerType::REGULAR, n);
+	} else {
+		SignalAllPools(n);
+	}
 }
 
 void TaskScheduler::YieldThread() {
@@ -499,87 +478,9 @@ idx_t TaskScheduler::GetEstimatedCPUId() {
 
 void TaskScheduler::RelaunchThreads() {
 	lock_guard<mutex> t(thread_lock);
-	auto n = requested_thread_count.load();
-	RelaunchThreadsInternal(n, false);
-}
-
-#ifndef DUCKDB_NO_THREADS
-static void SetThreadAffinity(thread &thread, const int &cpu_id) {
-#if defined(__GLIBC__)
-	cpu_set_t cpuset;
-	CPU_ZERO(&cpuset);
-	CPU_SET(cpu_id, &cpuset);
-
-	// note that we don't care about the return value here
-	// if we did not manage to set affinity, the thread just does not have affinity, which is OK
-	pthread_setaffinity_np(thread.native_handle(), sizeof(cpu_set_t), &cpuset);
-#endif
-}
-#endif
-
-void TaskScheduler::RelaunchThreadsInternal(int32_t n, bool destroy) {
-#ifndef DUCKDB_NO_THREADS
-	auto &config = DBConfig::GetConfig(db);
-	auto new_thread_count = NumericCast<idx_t>(n);
-
-	idx_t external_threads = 0;
-	ThreadPinMode pin_thread_mode = ThreadPinMode::AUTO;
-	if (!destroy) {
-		// If we are destroying, i.e., calling ~TaskScheduler, we don't want to read the settings
-		external_threads = Settings::Get<ExternalThreadsSetting>(config);
-		pin_thread_mode = Settings::Get<PinThreadsSetting>(db);
+	for (auto &pool : pools) {
+		pool->RelaunchThreads(*this, false);
 	}
-
-	if (threads.size() == new_thread_count) {
-		current_thread_count = NumericCast<int32_t>(threads.size() + external_threads);
-		return;
-	}
-	if (threads.size() > new_thread_count) {
-		// we are reducing the number of threads: clear all threads first
-		for (idx_t i = 0; i < threads.size(); i++) {
-			*markers[i] = false;
-		}
-		Signal(threads.size());
-		// now join the threads to ensure they are fully stopped before erasing them
-		for (idx_t i = 0; i < threads.size(); i++) {
-			threads[i]->internal_thread->join();
-		}
-		// erase the threads/markers
-		threads.clear();
-		markers.clear();
-	}
-	if (threads.size() < new_thread_count) {
-		// we are increasing the number of threads: launch them and run tasks on them
-		idx_t create_new_threads = new_thread_count - threads.size();
-
-		// Whether to pin threads to cores
-		static constexpr idx_t THREAD_PIN_THRESHOLD = 64;
-		const auto pin_threads =
-		    pin_thread_mode == ThreadPinMode::ON ||
-		    (pin_thread_mode == ThreadPinMode::AUTO && std::thread::hardware_concurrency() > THREAD_PIN_THRESHOLD);
-		for (idx_t i = 0; i < create_new_threads; i++) {
-			// launch a thread and assign it a cancellation marker
-			auto marker = unique_ptr<atomic<bool>>(new atomic<bool>(true));
-			unique_ptr<thread> worker_thread;
-			try {
-				worker_thread = make_uniq<thread>(ThreadExecuteTasks, this, marker.get());
-				if (pin_threads) {
-					SetThreadAffinity(*worker_thread, NumericCast<int>(threads.size()));
-				}
-			} catch (std::exception &ex) {
-				// thread constructor failed - this can happen when the system has too many threads allocated
-				// in this case we cannot allocate more threads - stop launching them
-				break;
-			}
-			auto thread_wrapper = make_uniq<SchedulerThread>(std::move(worker_thread));
-
-			threads.push_back(std::move(thread_wrapper));
-			markers.push_back(std::move(marker));
-		}
-	}
-	current_thread_count = NumericCast<int32_t>(threads.size() + external_threads);
-	BlockAllocator::Get(db).FlushAll();
-#endif
 }
 
 } // namespace duckdb

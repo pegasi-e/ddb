@@ -34,11 +34,11 @@ public:
 
 public:
 	//! Returns a table reference to the appended data.
-	static unique_ptr<TableRef> GetColumnDataTableRef(ColumnDataCollection &collection, const string &table_name,
-	                                                  const vector<string> &expected_names);
+	static unique_ptr<TableRef> GetColumnDataTableRef(ColumnDataCollection &collection, const Identifier &table_name,
+	                                                  const vector<Identifier> &expected_names);
 	//! Parses the statement to append data.
-	static unique_ptr<SQLStatement> ParseStatement(unique_ptr<TableRef> table_ref, const string &query,
-	                                               const string &table_name);
+	static unique_ptr<SQLStatement> ParseStatement(ClientContext &context, unique_ptr<TableRef> table_ref,
+	                                               const string &query, const string &table_name);
 
 protected:
 	//! The allocator for the column data collection.
@@ -57,7 +57,7 @@ protected:
 	AppenderType appender_type;
 	//! The amount of rows after which the appender flushes automatically.
 	idx_t flush_count = DEFAULT_FLUSH_COUNT;
-	//! Peak allocation threshold at which to flush the allocator when appender flushs chunk.
+	//! Peak allocation threshold at which to flush the allocator when appender flushes chunk.
 	optional_idx flush_memory_threshold;
 
 protected:
@@ -107,7 +107,7 @@ public:
 	virtual void AppendDefault(DataChunk &chunk, idx_t col, idx_t row);
 	//! Appends a column to the active column list.
 	//! Immediately flushes all previous data.
-	virtual void AddColumn(const string &name);
+	virtual void AddColumn(const Identifier &name);
 	//! Removes all columns from the active column list.
 	//! Immediately flushes all previous data.
 	virtual void ClearColumns();
@@ -144,33 +144,37 @@ protected:
 
 class Appender : public BaseAppender {
 public:
-	DUCKDB_API Appender(Connection &con, const string &database_name, const string &schema_name,
-	                    const string &table_name, const idx_t flush_memory_threshold = DConstants::INVALID_INDEX);
-	DUCKDB_API Appender(Connection &con, const string &schema_name, const string &table_name,
+	DUCKDB_API Appender(Connection &con, const Identifier &database_name, const Identifier &schema_name,
+	                    const Identifier &table_name, const idx_t flush_memory_threshold = DConstants::INVALID_INDEX);
+	DUCKDB_API Appender(Connection &con, const Identifier &schema_name, const Identifier &table_name,
 	                    const idx_t flush_memory_threshold = DConstants::INVALID_INDEX);
-	DUCKDB_API Appender(Connection &con, const string &table_name,
+	DUCKDB_API Appender(Connection &con, const Identifier &table_name,
 	                    const idx_t flush_memory_threshold = DConstants::INVALID_INDEX);
 	DUCKDB_API ~Appender() override;
 
 public:
 	void AppendDefault() override;
 	void AppendDefault(DataChunk &chunk, idx_t col, idx_t row) override;
-	void AddColumn(const string &name) override;
+	void AddColumn(const Identifier &name) override;
 	void ClearColumns() override;
 	//! Get the expected names based on the active columns.
-	vector<string> GetExpectedNames();
+	vector<Identifier> GetExpectedNames();
 	//! Construct a query that appends data from, typically, a column data collection.
-	static string ConstructQuery(TableDescription &description_p, const string &table_name,
-	                             const vector<string> &expected_names);
+	static string ConstructQuery(TableDescription &description_p, const Identifier &table_name,
+	                             const vector<Identifier> &expected_names);
 
 private:
+	//begin Anybase changes
+	//end Anybase changes
 	unordered_map<column_t, Value> default_values;
+//begin Anybase changes
+//end Anybase changes
 
 protected:
 	void FlushInternal(ColumnDataCollection &collection) override;
 	Value GetDefaultValue(idx_t column);
+//begin Anybase changes
 
-// start Anybase changes
 public:
 	//! A reference to a database connection that created this appender
 	weak_ptr<ClientContext> context;
@@ -181,13 +185,13 @@ protected:
 	//! If not empty, then this holds all logical column IDs of columns provided by the appender.
 	//! Any other columns default to NULL, or their default values.
 	vector<LogicalIndex> column_ids;
-	// end Anybase changes
+//end Anybase changes
 };
 
 class QueryAppender : public BaseAppender {
 public:
 	DUCKDB_API QueryAppender(Connection &con, string query, vector<LogicalType> types,
-	                         vector<string> names = vector<string>(), string table_name = string(),
+	                         vector<Identifier> names = vector<Identifier>(), Identifier table_name = Identifier(),
 	                         const idx_t flush_memory_threshold = DConstants::INVALID_INDEX);
 	DUCKDB_API ~QueryAppender() override;
 
@@ -197,9 +201,9 @@ private:
 	//! The query to run.
 	string query;
 	//! The column names of the to-be-appended data, or "col1, col2, ...", if empty.
-	vector<string> names;
+	vector<Identifier> names;
 	//! The table name that we can reference in the query, or "appended_data", if empty.
-	string table_name;
+	Identifier table_name;
 
 protected:
 	void FlushInternal(ColumnDataCollection &collection) override;
@@ -216,27 +220,27 @@ public:
 	                            const idx_t flush_count = DEFAULT_FLUSH_COUNT,
 	                            const idx_t flush_memory_threshold = DConstants::INVALID_INDEX);
 	DUCKDB_API ~InternalAppender() override;
+//begin Anybase changes
 
 protected:
 	void FlushInternal(ColumnDataCollection &collection) override;
 };
 
-// start Anybase changes
 //! Used to merge and insert content into a table.  This object mirrors the way upsert works for the query engine.
 //! Primary key is assumed to be the conflict target
 class Merger : public Appender {
-	public:
-		// Mergers and inserts columns for the given column names.
-		DUCKDB_API Merger(Connection &con, const string &database_name, const string &schema_name,
-							const string &table_name);
-		DUCKDB_API Merger(Connection &con, const string &schema_name, const string &table_name);
-		DUCKDB_API Merger(Connection &con, const string &table_name);
-		DUCKDB_API ~Merger() override;
+public:
+	// Mergers and inserts columns for the given column names.
+	DUCKDB_API Merger(Connection &con, const string &database_name, const string &schema_name,
+	                  const string &table_name);
+	DUCKDB_API Merger(Connection &con, const string &schema_name, const string &table_name);
+	DUCKDB_API Merger(Connection &con, const string &table_name);
+	DUCKDB_API ~Merger() override;
+//end Anybase changes
 
-	protected:
-		void FlushInternal(ColumnDataCollection &collection) override;
-	};
-// end Anybase changes
+protected:
+	void FlushInternal(ColumnDataCollection &collection) override;
+};
 
 template <>
 DUCKDB_API void BaseAppender::Append(bool value);

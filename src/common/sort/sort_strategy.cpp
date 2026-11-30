@@ -1,3 +1,6 @@
+//begin Anybase changes
+#include "duckdb/common/types/row/tuple_data_collection.hpp"
+//end Anybase changes
 #include "duckdb/common/sorting/sort_strategy.hpp"
 #include "duckdb/common/sorting/full_sort.hpp"
 #include "duckdb/common/sorting/hashed_sort.hpp"
@@ -18,7 +21,8 @@ SortStrategy::SortStrategy(const Types &input_types) : payload_types(input_types
 void SortStrategy::Synchronize(const GlobalSinkState &source, GlobalSinkState &target) const {
 }
 
-void SortStrategy::SortColumnData(ExecutionContext &context, hash_t hash_bin, OperatorSinkFinalizeInput &finalize) {
+void SortStrategy::SortColumnData(ExecutionContext &context, hash_t hash_bin,
+                                  OperatorSinkFinalizeInput &finalize) const {
 	//	Nothing to sort
 	return;
 }
@@ -41,6 +45,14 @@ unique_ptr<SortStrategy> SortStrategy::Factory(ClientContext &client,
 	} else {
 		return make_uniq<NaturalSort>(payload_types);
 	}
+}
+
+unique_ptr<TupleDataCollection> SortStrategy::TryTakeSinglePartition(idx_t, GlobalSourceState &) const {
+	return nullptr;
+}
+
+void SortStrategy::RegisterHyperLogLog(LocalSinkState &, ParallelHyperLogLogLocalState &) const {
+	// NOP for all but HashedSort
 }
 
 } // namespace duckdb

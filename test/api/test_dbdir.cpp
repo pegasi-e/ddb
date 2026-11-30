@@ -4,9 +4,27 @@
 #include "test_helpers.hpp"
 
 using namespace duckdb;
-using namespace std;
+
+namespace {
+class InMemoryTestDirectory {
+public:
+	InMemoryTestDirectory() : original_directory(TestGetCurrentDirectory()) {
+		TestChangeDirectory(LocalTestDirectoryPath());
+	}
+
+	~InMemoryTestDirectory() {
+		TestChangeDirectory(original_directory);
+	}
+
+private:
+	string original_directory;
+};
+} // namespace
 
 static void test_in_memory_initialization(string dbdir) {
+	// Exercise the default ".tmp" path without sharing it with concurrent unittest processes.
+	// Restore the working directory after the database closes, including on assertion failure.
+	InMemoryTestDirectory test_directory;
 	duckdb::unique_ptr<FileSystem> fs = FileSystem::CreateLocal();
 	duckdb::unique_ptr<DuckDB> db;
 	duckdb::unique_ptr<Connection> con;
@@ -20,8 +38,10 @@ static void test_in_memory_initialization(string dbdir) {
 	REQUIRE_NOTHROW(db = make_uniq<DuckDB>(dbdir));
 	REQUIRE_NOTHROW(con = make_uniq<Connection>(*db));
 
+	REQUIRE_NO_FAIL(con->Query("SET threads=1"));
+
 	// force the in-memory directory to be created by creating a table bigger than the memory limit
-	REQUIRE_NO_FAIL(con->Query("PRAGMA memory_limit='2MB'"));
+	REQUIRE_NO_FAIL(con->Query("PRAGMA memory_limit='4MB'"));
 	REQUIRE_NO_FAIL(con->Query("CREATE TABLE integers AS SELECT * FROM range(1000000)"));
 
 	// the temporary folder .tmp should be created in in-memory mode

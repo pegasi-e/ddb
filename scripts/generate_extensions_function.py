@@ -3,6 +3,7 @@ import csv
 import re
 import argparse
 import glob
+import sys
 from typing import Set, Tuple, cast
 import pathlib
 from typing import NamedTuple
@@ -46,11 +47,16 @@ DUCKDB_PATH = os.path.join(*args.shell.split('/'))
 HEADER_PATH = os.path.join("src", "include", "duckdb", "main", "extension_entries.hpp")
 
 EXTENSION_DEPENDENCIES = {
-    'iceberg': [
-        'avro',
+    'ducklake': [
         'parquet',
     ],
-    'ducklake': [
+    'glue': [
+        'avro',
+        'json',
+        'parquet',
+    ],
+    'iceberg': [
+        'avro',
         'parquet',
     ],
 }
@@ -68,6 +74,10 @@ class CatalogType(str, Enum):
 
 
 parameter_type_map = {"TIMESTAMP WITH TIME ZONE": "TIMESTAMPTZ", "TIME WITH TIME ZONE": "TIMETZ"}
+
+
+def log(message: str):
+    print(message, file=sys.stderr, flush=True)
 
 
 def catalog_type_from_type(catalog_type: str) -> CatalogType:
@@ -216,6 +226,18 @@ class ExtensionSecretType(NamedTuple):
         return output
 
 
+class ExtensionExternalResourceType(NamedTuple):
+    extension: str
+    name: str
+
+    @staticmethod
+    def create_map(input: List[Tuple[str, str]]) -> Dict[str, "ExtensionExternalResourceType"]:
+        output: Dict[str, "ExtensionExternalResourceType"] = {}
+        for x in input:
+            output[x[0]] = ExtensionExternalResourceType(x[1], x[0])
+        return output
+
+
 class ExtensionCopyFunction(NamedTuple):
     extension: str
     name: str
@@ -247,6 +269,7 @@ class ParsedEntries:
         self.function_overloads = {}
         self.settings = {}
         self.secret_types = {}
+        self.external_resource_types = {}
         self.types = {}
         self.copy_functions = {}
 
@@ -277,6 +300,12 @@ class ParsedEntries:
         res = [(x[0], x[1]) for x in res]
         self.secret_types = ExtensionSecretType.create_map(res)
 
+        # Get the external resource types
+        ext_external_resource_types_file_blob = get_slice_of_file("EXTENSION_EXTERNAL_RESOURCE_TYPES", file_blob)
+        res = parse_records(ext_external_resource_types_file_blob)
+        res = [(x[0], x[1]) for x in res]
+        self.external_resource_types = ExtensionExternalResourceType.create_map(res)
+
         # Get the extension types
         ext_copy_functions_blob = get_slice_of_file("EXTENSION_COPY_FUNCTIONS", file_blob)
         res = parse_records(ext_copy_functions_blob)
@@ -302,26 +331,25 @@ class ParsedEntries:
         self.copy_functions = {k: v for k, v in self.copy_functions.items() if v.extension not in extensions}
         self.settings = {k: v for k, v in self.settings.items() if v.extension not in extensions}
         self.secret_types = {k: v for k, v in self.secret_types.items() if v.extension not in extensions}
+        self.external_resource_types = {
+            k: v for k, v in self.external_resource_types.items() if v.extension not in extensions
+        }
         self.types = {k: v for k, v in self.types.items() if v.extension not in extensions}
 
 
 def check_prerequisites():
     if not os.path.isfile(DUCKDB_PATH):
-        print(f"{DUCKDB_PATH} not found")
-        print(
-            "please run 'GENERATE_EXTENSION_ENTRIES=1 BUILD_ALL_EXT=1 make release', you might have to manually add DONT_LINK to all extension_configs"
-        )
+        log(f"{DUCKDB_PATH} not found")
+        log("please run 'GENERATE_EXTENSION_ENTRIES=1 BUILD_ALL_EXT=1 make release'")
         exit(1)
     if len(args.extensions) == 0 and not os.path.isfile(EXTENSIONS_PATH):
-        print(f"{EXTENSIONS_PATH} not found and --extensions it not set")
-        print("Either:")
-        print(
-            "* run 'GENERATE_EXTENSION_ENTRIES=1 BUILD_ALL_EXT=1 make release', you might have to manually add DONT_LINK to all extension_configs"
-        )
-        print("* Specify a comma separated list of extensions using --extensions")
+        log(f"{EXTENSIONS_PATH} not found and --extensions it not set")
+        log("Either:")
+        log("* run 'GENERATE_EXTENSION_ENTRIES=1 BUILD_ALL_EXT=1 make release'")
+        log("* Specify a comma separated list of extensions using --extensions")
         exit(1)
     if not os.path.isdir(args.extension_repository):
-        print(f"provided --extension_repository '{args.extension_repository}' is not a valid directory")
+        log(f"provided --extension_repository '{args.extension_repository}' is not a valid directory")
         exit(1)
 
 
@@ -383,6 +411,7 @@ def get_functions(load="") -> (Set[Function], Dict[Function, List[FunctionOverlo
             parameter_types,
             return_type
         from duckdb_functions()
+        where function_type <> 'window'
         ORDER BY function_name, function_type;
     """
     # ['name_1,type_1', ..., 'name_n,type_n']
@@ -411,10 +440,11 @@ def get_functions(load="") -> (Set[Function], Dict[Function, List[FunctionOverlo
 
 
 def get_settings(load="") -> Set[str]:
+    # Debug and deprecated settings still need to trigger autoloading
     GET_SETTINGS_QUERY = """
         select distinct
             name
-        from duckdb_settings();
+        from duckdb_settings(include_all := true);
     """
     settings = get_query(GET_SETTINGS_QUERY, load)
     res = set()
@@ -438,6 +468,19 @@ def get_secret_types(load="") -> Set[str]:
     return res
 
 
+def get_external_resource_types(load="") -> Set[str]:
+    GET_EXTERNAL_RESOURCE_TYPES_QUERY = """
+        select distinct
+            name
+        from duckdb_external_resource_types();
+    """
+    resource_types = get_query(GET_EXTERNAL_RESOURCE_TYPES_QUERY, load)
+    res = set()
+    for resource_type in resource_types:
+        res.add(resource_type['name'])
+    return res
+
+
 class ExtensionData:
     def __init__(self):
         # Map of extension -> ExtensionFunction
@@ -446,6 +489,8 @@ class ExtensionData:
         self.settings_map: Dict[str, ExtensionSetting] = {}
         # Map of extension -> ExtensionSecretType
         self.secret_types_map: Dict[str, ExtensionSecretType] = {}
+        # Map of external resource type -> ExtensionExternalResourceType
+        self.external_resource_types_map: Dict[str, ExtensionExternalResourceType] = {}
         # Map of function -> extension function overloads
         self.function_overloads: Dict[Function, List[ExtensionFunctionOverload]] = {}
         # All function overloads (also ones that will not be written to the file)
@@ -453,10 +498,12 @@ class ExtensionData:
 
         self.base_settings: Set[str] = set()
         self.base_secret_types: Set[str] = set()
+        self.base_external_resource_types: Set[str] = set()
         self.base_functions: Set[Function] = set()
 
         self.extension_settings: Dict[str, Set[str]] = {}
         self.extension_secret_types: Dict[str, Set[str]] = {}
+        self.extension_external_resource_types: Dict[str, Set[str]] = {}
         self.extension_functions: Dict[str, Set[Function]] = {}
 
         self.added_extensions: Set[str] = set()
@@ -471,16 +518,18 @@ class ExtensionData:
         self.stored_settings: Dict[str, List[str]] = {'arrow': [], 'spatial': []}
 
     def set_base(self):
-        (functions, function_overloads) = get_functions()
+        functions, function_overloads = get_functions()
         self.base_functions: Set[Function] = functions
         self.base_settings: Set[str] = get_settings()
         self.base_secret_types: Set[str] = get_secret_types()
+        self.base_external_resource_types: Set[str] = get_external_resource_types()
 
     def add_entries(self, entries: ParsedEntries):
         self.function_map.update(entries.functions)
         self.function_overloads.update(entries.function_overloads)
         self.settings_map.update(entries.settings)
         self.secret_types_map.update(entries.secret_types)
+        self.external_resource_types_map.update(entries.external_resource_types)
 
     def load_dependencies(self, extension_name: str) -> str:
         if extension_name not in EXTENSION_DEPENDENCIES:
@@ -490,10 +539,10 @@ class ExtensionData:
         dependencies = EXTENSION_DEPENDENCIES[extension_name]
         for item in dependencies:
             if item not in self.extensions:
-                print(f"Could not load extension '{extension_name}', dependency '{item}' is missing")
+                log(f"Could not load extension '{extension_name}', dependency '{item}' is missing")
                 exit(1)
             extension_path = self.extensions[item]
-            print(f"Load {item} at {extension_path}")
+            log(f"Load {item} at {extension_path}")
             res += f"LOAD '{extension_path}';"
         return res
 
@@ -507,17 +556,19 @@ class ExtensionData:
             # Perform a LOAD and add the added settings/functions/secret_types
             extension_path = self.extensions[extension_name]
 
-            print(f"Load {extension_name} at {extension_path}")
+            log(f"Load {extension_name} at {extension_path}")
             load = self.load_dependencies(extension_name)
             load += f"LOAD '{extension_path}';"
 
-            (functions, function_overloads) = get_functions(load)
+            functions, function_overloads = get_functions(load)
             extension_functions = list(functions)
             extension_settings = list(get_settings(load))
             extension_secret_types = list(get_secret_types(load))
+            extension_external_resource_types = list(get_external_resource_types(load))
 
             self.add_settings(extension_name, extension_settings)
             self.add_secret_types(extension_name, extension_secret_types)
+            self.add_external_resource_types(extension_name, extension_external_resource_types)
             self.add_functions(extension_name, extension_functions, function_overloads)
         elif extension_name in self.stored_functions or extension_name in self.stored_settings:
             # Retrieve the list of settings/functions from our hardcoded list
@@ -525,14 +576,15 @@ class ExtensionData:
             extension_settings = self.stored_settings[extension_name]
             extension_secret_types = self.stored_secret_types[extension_name]
 
-            print(f"Loading {extension_name} from stored functions: {extension_functions}")
+            log(f"Loading {extension_name} from stored functions: {extension_functions}")
             self.add_settings(extension_name, extension_settings)
             self.add_secret_types(extension_name, extension_secret_types)
+            self.add_external_resource_types(extension_name, [])
             self.add_functions(extension_name, extension_functions)
         else:
             error = f"""Missing extension {extension_name} and not found in stored_functions/stored_settings/stored_secret_types
 Please double check if '{args.extension_repository}' is the right location to look for ./**/*.duckdb_extension files"""
-            print(error)
+            log(error)
             exit(1)
         self.added_extensions.add(extension_name)
 
@@ -579,6 +631,26 @@ Please double check if '{args.extension_repository}' is the right location to lo
             secret_types_to_add[secret_type_name] = ExtensionSecretType(extension_name, secret_type_name)
 
         self.secret_types_map.update(secret_types_to_add)
+
+    def add_external_resource_types(self, extension_name: str, resource_types_list: List[str]):
+        extension_name = extension_name.lower()
+
+        base_resource_types = set()
+        base_resource_types.update(self.base_external_resource_types)
+        if extension_name in EXTENSION_DEPENDENCIES:
+            for item in EXTENSION_DEPENDENCIES[extension_name]:
+                assert item in self.extension_external_resource_types
+                base_resource_types.update(self.extension_external_resource_types[item])
+
+        # Type names are case-sensitive: stored as the extension registers them
+        added_resource_types: Set[str] = set(resource_types_list) - base_resource_types
+        self.extension_external_resource_types[extension_name] = added_resource_types
+
+        resource_types_to_add: Dict[str, ExtensionExternalResourceType] = {}
+        for resource_type in added_resource_types:
+            resource_types_to_add[resource_type] = ExtensionExternalResourceType(extension_name, resource_type)
+
+        self.external_resource_types_map.update(resource_types_to_add)
 
     def get_extension_overloads(
         self, extension_name: str, overloads: Dict[Function, List[FunctionOverload]]
@@ -633,26 +705,31 @@ Please double check if '{args.extension_repository}' is the right location to lo
     def validate(self):
         parsed_entries = ParsedEntries(HEADER_PATH)
         if self.function_map != parsed_entries.functions:
-            print("Function map mismatches:")
+            log("Function map mismatches:")
             print_map_diff(self.function_map, parsed_entries.functions)
             exit(1)
         if self.settings_map != parsed_entries.settings:
-            print("Settings map mismatches:")
+            log("Settings map mismatches:")
             print_map_diff(self.settings_map, parsed_entries.settings)
             exit(1)
         if self.secret_types_map != parsed_entries.secret_types:
-            print("SecretTypes map mismatches:")
+            log("SecretTypes map mismatches:")
             print_map_diff(self.secret_types_map, parsed_entries.secret_types)
             exit(1)
+        if self.external_resource_types_map != parsed_entries.external_resource_types:
+            log("ExternalResourceTypes map mismatches:")
+            print_map_diff(self.external_resource_types_map, parsed_entries.external_resource_types)
+            exit(1)
 
-        print("All entries found: ")
-        print(" > functions: " + str(len(parsed_entries.functions)))
-        print(" > settings:  " + str(len(parsed_entries.settings)))
-        print(" > secret_types:  " + str(len(parsed_entries.secret_types)))
+        log("All entries found: ")
+        log(" > functions: " + str(len(parsed_entries.functions)))
+        log(" > settings:  " + str(len(parsed_entries.settings)))
+        log(" > secret_types:  " + str(len(parsed_entries.secret_types)))
+        log(" > external_resource_types:  " + str(len(parsed_entries.external_resource_types)))
 
     def verify_export(self):
         if len(self.function_map) == 0 or len(self.settings_map) == 0 or len(self.secret_types_map) == 0:
-            print(
+            log(
                 """
 The provided configuration produced an empty function map or empty settings map or empty secret types map
 This is likely caused by building DuckDB with extensions linked in
@@ -717,6 +794,22 @@ static constexpr ExtensionEntry EXTENSION_SECRET_TYPES[] = {\n"""
         result += "}; // END_OF_EXTENSION_SECRET_TYPES\n"
         return result
 
+    def export_external_resource_types(self) -> str:
+        result = """
+// Resource types registered by extensions: CREATE/REGISTER EXTERNAL RESOURCE '<type>' autoloads the extension
+static constexpr ExtensionEntry EXTENSION_EXTERNAL_RESOURCE_TYPES[] = {\n"""
+        for resource_type_name in sorted(self.external_resource_types_map):
+            resource_type = self.external_resource_types_map[resource_type_name]
+            # ExtensionEntry stores the name in a char[48]
+            assert (
+                len(resource_type_name) < 48
+            ), f"external resource type name too long for ExtensionEntry: {resource_type_name}"
+            result += "\t{"
+            result += f'"{resource_type_name}", "{resource_type.extension}"'
+            result += "},\n"
+        result += "}; // END_OF_EXTENSION_EXTERNAL_RESOURCE_TYPES\n"
+        return result
+
 
 # Get the slice of the file containing the var (assumes // END_OF_<varname> comment after var)
 def get_slice_of_file(var_name, file_str):
@@ -731,8 +824,8 @@ def print_map_diff(d1, d2):
 
     diff1 = str(set(s1) - set(s2))
     diff2 = str(set(s2) - set(s1))
-    print("Diff between maps: " + diff1 + "\n")
-    print("Diff between maps: " + diff2 + "\n")
+    log("Diff between maps: " + diff1 + "\n")
+    log("Diff between maps: " + diff2 + "\n")
 
 
 def get_extension_path_map() -> Dict[str, str]:
@@ -741,7 +834,7 @@ def get_extension_path_map() -> Dict[str, str]:
     extension_repository = args.extension_repository
     for location in glob.iglob(extension_repository + '/**/*.duckdb_extension', recursive=True):
         name, _ = os.path.splitext(os.path.basename(location))
-        print(f"Located extension: {name} in path: '{location}'")
+        log(f"Located extension: {name} in path: '{location}'")
         extension_paths[name] = location
     return extension_paths
 
@@ -794,6 +887,7 @@ struct ExtensionFunctionOverloadEntry {
 static constexpr ExtensionEntry EXTENSION_COPY_FUNCTIONS[] = {
     {"parquet", "parquet"},
     {"json", "json"},
+    {"geojson", "json"},
     {"avro", "avro"},
     {"iceberg", "iceberg"}
 }; // END_OF_EXTENSION_COPY_FUNCTIONS
@@ -803,7 +897,14 @@ static constexpr ExtensionEntry EXTENSION_COPY_FUNCTIONS[] = {
 static constexpr ExtensionEntry EXTENSION_TYPES[] = {
     {"json", "json"},
     {"inet", "inet"},
+    {"parquet_variant", "parquet"},
 }; // END_OF_EXTENSION_TYPES
+
+// Note: these are currently hardcoded in scripts/generate_extensions_function.py
+// TODO: automate by passing though to script via duckdb
+static constexpr ExtensionEntry EXTENSION_STORAGE_EXTENSIONS[] = {
+    {"arn", "aws"},
+}; // END_OF_EXTENSION_STORAGE_EXTENSIONS
 
 // Note: these are currently hardcoded in scripts/generate_extensions_function.py
 // TODO: automate by passing though to script via duckdb
@@ -846,6 +947,8 @@ static constexpr ExtensionEntry EXTENSION_FILE_POSTFIXES[] = {
     {".json", "json"},
     {".jsonl", "json"},
     {".ndjson", "json"},
+    {".geojson", "json"},
+    {".geojsonl", "json"},
     {".shp", "spatial"},
     {".gpkg", "spatial"},
     {".fgb", "spatial"},
@@ -872,6 +975,8 @@ static constexpr ExtensionEntry EXTENSION_SECRET_PROVIDERS[] = {{"s3/config", "h
                                                                 {"r2/credential_chain", "aws"},
                                                                 {"aws/credential_chain", "aws"},
                                                                 {"rds/credential_chain", "aws"},
+                                                                {"s3/none", "aws"},
+                                                                {"aws/none", "aws"},
                                                                 {"azure/access_token", "azure"},
                                                                 {"azure/config", "azure"},
                                                                 {"azure/credential_chain", "azure"},
@@ -882,6 +987,13 @@ static constexpr ExtensionEntry EXTENSION_SECRET_PROVIDERS[] = {{"s3/config", "h
                                                                 {"mysql/config", "mysql_scanner"},
                                                                 {"postgres/config", "postgres_scanner"}
 }; // EXTENSION_SECRET_PROVIDERS
+
+// Note: these are currently hardcoded in scripts/generate_extensions_function.py
+// TODO: automate by passing though to script via duckdb
+static constexpr ExtensionEntry EXTENSION_LOG_TYPES[] = {
+    {"DeltaKernel", "delta"}, {"DuckLakeMetadata", "ducklake"},         {"HTTPFSInfo", "httpfs"},
+    {"Iceberg", "iceberg"},   {"IcebergDataFileWritten", "iceberg"},    {"PostgresQueryLog", "postgres_scanner"}, {"Quack", "quack"},
+}; // END_OF_EXTENSION_LOG_TYPES
 
 static constexpr const char *AUTOLOADABLE_EXTENSIONS[] = {
     "autocomplete",
@@ -894,13 +1006,16 @@ static constexpr const char *AUTOLOADABLE_EXTENSIONS[] = {
     "encodings",
     "excel",
     "fts",
+    "glue",
     "httpfs",
     "iceberg",
     "icu",
     "inet",
     "json",
+    "legacy_parser",
     "motherduck",
     "mysql_scanner",
+    "odbc_scanner",
     "parquet",
     "postgres_scanner",
     "quack",
@@ -931,6 +1046,9 @@ static constexpr const char *AUTOLOADABLE_EXTENSIONS[] = {
     exported_secret_types = data.export_secret_types()
     file.write(exported_secret_types)
 
+    exported_external_resource_types = data.export_external_resource_types()
+    file.write(exported_external_resource_types)
+
     file.write(INCLUDE_FOOTER)
     file.close()
 
@@ -960,7 +1078,6 @@ def main():
     extension_data.add_entries(parsed_entries)
 
     for extension_name in extension_names:
-        print(extension_name)
         # For every extension, add the functions/settings added by the extension
         extension_data.add_extension(extension_name)
 

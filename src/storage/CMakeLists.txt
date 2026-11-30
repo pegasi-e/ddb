@@ -1,6 +1,7 @@
 add_subdirectory(buffer)
 add_subdirectory(checkpoint)
 add_subdirectory(compression)
+add_subdirectory(external_file_cache)
 add_subdirectory(metadata)
 add_subdirectory(serialization)
 add_subdirectory(statistics)
@@ -11,19 +12,18 @@ add_library_unity(
   OBJECT
   arena_allocator.cpp
   buffer_manager.cpp
-  caching_file_system.cpp
-  caching_file_system_wrapper.cpp
   checkpoint_manager.cpp
   temporary_memory_manager.cpp
   block.cpp
   block_allocator.cpp
+  database_handle.cpp
   data_pointer.cpp
   data_table.cpp
-  external_file_cache.cpp
-  external_file_cache_util.cpp
+  index_entry.cpp
   index.cpp
   local_storage.cpp
   magic_bytes.cpp
+  object_cache.cpp
   storage_manager.cpp
   standard_buffer_manager.cpp
   temporary_file_manager.cpp

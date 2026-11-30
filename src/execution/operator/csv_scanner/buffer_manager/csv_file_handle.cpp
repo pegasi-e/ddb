@@ -20,7 +20,9 @@ CSVFileHandle::CSVFileHandle(ClientContext &context_p, unique_ptr<FileHandle> fi
 
 unique_ptr<FileHandle> CSVFileHandle::OpenFileHandle(FileSystem &fs, Allocator &allocator, const OpenFileInfo &file,
                                                      FileCompressionType compression) {
-	auto file_handle = fs.OpenFile(file, FileFlags::FILE_FLAGS_READ | compression);
+	FileOpenFlags flags = FileFlags::FILE_FLAGS_READ | FileFlags::FILE_FLAGS_PARALLEL_ACCESS | std::move(compression);
+	flags.SetCachingMode(CachingMode::CACHE_REMOTE_ONLY);
+	auto file_handle = fs.OpenFile(file, flags);
 	if (file_handle->CanSeek()) {
 		file_handle->Reset();
 	}
@@ -59,6 +61,9 @@ bool CSVFileHandle::OnDiskFile() const {
 
 void CSVFileHandle::Reset() {
 	file_handle->Reset();
+	stored_bytes_untaken = 0;
+	stored_bytes_counted = 0;
+	encoder.Reset();
 	finished = false;
 	requested_bytes = 0;
 }
@@ -69,6 +74,11 @@ bool CSVFileHandle::IsPipe() const {
 
 idx_t CSVFileHandle::FileSize() const {
 	return file_size;
+}
+
+bool CSVFileHandle::HasKnownBufferRanges() const {
+	return compression_type == FileCompressionType::UNCOMPRESSED && can_seek && !is_pipe &&
+	       encoder.encoding_name == "utf-8";
 }
 
 bool CSVFileHandle::FinishedReading() const {
@@ -85,6 +95,7 @@ idx_t CSVFileHandle::Read(void *buffer, idx_t nr_bytes) {
 	}
 
 	requested_bytes += nr_bytes;
+	const idx_t encoded_before = encoder.EncodedBytesRead();
 	// if this is a plain file source OR we can seek we are not caching anything
 	idx_t bytes_read = 0;
 	if (encoder.encoding_name == "utf-8") {
@@ -92,11 +103,33 @@ idx_t CSVFileHandle::Read(void *buffer, idx_t nr_bytes) {
 	} else {
 		bytes_read = encoder.Encode(*file_handle, static_cast<char *>(buffer), nr_bytes);
 	}
+	// the position in the stored file: the compressed bytes consumed for a compressed file (a gzip header included),
+	// and the bytes before decoding for an encoding other than utf-8
+	idx_t stored_position;
+	if (compression_type != FileCompressionType::UNCOMPRESSED) {
+		stored_position = file_handle->GetProgress();
+	} else if (can_seek) {
+		stored_position = file_handle->SeekPosition();
+	} else if (encoder.encoding_name == "utf-8") {
+		stored_position = stored_bytes_counted + bytes_read;
+	} else {
+		stored_position = stored_bytes_counted + encoder.EncodedBytesRead() - encoded_before;
+	}
+	if (stored_position > stored_bytes_counted) {
+		stored_bytes_untaken += stored_position - stored_bytes_counted;
+		stored_bytes_counted = stored_position;
+	}
 	if (!finished) {
 		finished = bytes_read == 0;
 	}
-	uncompressed_bytes_read += static_cast<idx_t>(bytes_read);
+	uncompressed_bytes_read.fetch_add(static_cast<idx_t>(bytes_read), std::memory_order_relaxed);
 	return UnsafeNumericCast<idx_t>(bytes_read);
+}
+
+void CSVFileHandle::ReadAt(void *buffer, idx_t nr_bytes, idx_t position) {
+	D_ASSERT(HasKnownBufferRanges());
+	D_ASSERT(position + nr_bytes <= file_size);
+	file_handle->Read(context, buffer, nr_bytes, position);
 }
 
 string CSVFileHandle::ReadLine() {

@@ -12,9 +12,9 @@
 #include "duckdb/storage/storage_lock.hpp"
 #include "duckdb/common/enums/checkpoint_type.hpp"
 #include "duckdb/common/queue.hpp"
-// Start Anybase changes
+//begin Anybase changes
 #include "duckdb/storage/table/commit_version_manager.hpp"
-// End Anybase changes
+//end Anybase changes
 
 namespace duckdb {
 class DuckTransactionManager;
@@ -24,21 +24,12 @@ struct UndoBufferProperties;
 //! CleanupInfo collects transactions awaiting cleanup.
 //! This ensures we can clean up after releasing the transaction lock.
 struct DuckCleanupInfo {
-	//! All transactions in a cleanup info share the same lowest_start_time.
-	transaction_t lowest_start_time;
+	//! All transactions in a cleanup info share the same lowest_visibility_bound.
+	VisibilityBound lowest_visibility_bound;
 	vector<unique_ptr<DuckTransaction>> transactions;
 
 	void Cleanup();
 	bool ScheduleCleanup() noexcept;
-};
-
-struct ActiveCheckpointWrapper {
-	explicit ActiveCheckpointWrapper(DuckTransactionManager &manager);
-
-	void Clear();
-
-	DuckTransactionManager &manager;
-	bool is_cleared;
 };
 
 //! The Transaction Manager is responsible for creating and managing
@@ -60,28 +51,31 @@ public:
 
 	void Checkpoint(ClientContext &context, bool force = false) override;
 
-	transaction_t LowestActiveId() const {
-		return lowest_active_id;
-	}
-	transaction_t LowestActiveStart() const {
-		return lowest_active_start;
+	VisibilityBound LowestVisibilityBound() const {
+		return lowest_visibility_bound;
 	}
 	transaction_t GetLastCommit() const {
 		return last_commit;
 	}
-	transaction_t GetActiveCheckpoint() const {
-		return active_checkpoint;
+	optional_idx GetActiveCheckpoint() const {
+		auto id = active_checkpoint.load();
+		return id == 0 ? optional_idx() : optional_idx(id);
 	}
-	transaction_t GetNewCheckpointId();
-	void ResetCheckpointId();
-	// Start Anybase changes
+	idx_t NextCheckpointId() {
+		return ++next_checkpoint_id;
+	}
+	//begin Anybase changes
+	void SetActiveCheckpoint(idx_t checkpoint_id, CommitHLC snapshot_hlc);
+	//end Anybase changes
+	void ResetActiveCheckpoint();
+	//begin Anybase changes
 	CommitHLC GetCommitHLC();
 	CommitHLC GetCheckpointHLC();
 	void RestoreCommitHLC(CommitHLC hlc);
 	void SetCommitHLC(CommitHLC hlc);
 	void ReplayCommitHLC(CommitHLC hlc);
 	ErrorData CommitTransaction(ClientContext &context, Transaction &transaction, CommitHLC *out_commit_hlc);
-	// End Anybase changes
+	//end Anybase changes
 
 	bool IsDuckTransactionManager() override {
 		return true;
@@ -116,10 +110,25 @@ protected:
 private:
 	//! Generates a new commit timestamp
 	transaction_t GetCommitTimestamp();
+	//! Allocates the cleanup info, and reserves the space RemoveTransaction needs to re-home a transaction.
+	//! RemoveTransaction is noexcept, so it cannot do this itself: it must not allocate at all. Call this with
+	//! transaction_lock held, immediately before RemoveTransaction, so that a failure to allocate is reported
+	//! while the transaction lists are still untouched.
+	unique_ptr<DuckCleanupInfo> CreateCleanupInfo();
 	//! Remove the given transaction from the list of active transactions
-	unique_ptr<DuckCleanupInfo> RemoveTransaction(DuckTransaction &transaction) noexcept;
+	unique_ptr<DuckCleanupInfo> RemoveTransaction(DuckTransaction &transaction,
+	                                              unique_ptr<DuckCleanupInfo> cleanup_info) noexcept;
 	//! Remove the given transaction from the list of active transactions
-	unique_ptr<DuckCleanupInfo> RemoveTransaction(DuckTransaction &transaction, bool store_transaction) noexcept;
+	unique_ptr<DuckCleanupInfo> RemoveTransaction(DuckTransaction &transaction, bool store_transaction,
+	                                              unique_ptr<DuckCleanupInfo> cleanup_info) noexcept;
+	//! Recompute lowest_visibility_bound over the active transactions, leaving out `exclude`, and
+	//! return its index among them (their count when absent). Caller holds the transaction lock
+	idx_t UpdateLowestVisibilityBound(optional_ptr<DuckTransaction> exclude) noexcept;
+	//! Move the committed transactions below the cleanup info's lowest visibility bound into it.
+	//! Caller holds the transaction lock; must not allocate (see CreateCleanupInfo)
+	void SweepCommittedTransactions(DuckCleanupInfo &cleanup_info) noexcept;
+	//! Hand a cleanup to the background cleanup thread, if it has anything to do
+	void QueueCleanup(unique_ptr<DuckCleanupInfo> cleanup_info);
 
 	//! Whether or not we can checkpoint
 	CheckpointDecision CanCheckpoint(DuckTransaction &transaction, unique_ptr<StorageLockKey> &checkpoint_lock,
@@ -135,24 +144,25 @@ private:
 	transaction_t current_start_timestamp;
 	//! The current transaction ID used by transactions
 	transaction_t current_transaction_id;
-	//! The lowest active transaction id
-	atomic<transaction_t> lowest_active_id;
-	//! The lowest active transaction timestamp
-	atomic<transaction_t> lowest_active_start;
+	//! The lowest bound any active transaction reads at. A version preceding it is visible to
+	//! every active transaction, so whatever it supersedes can be cleaned up or compacted
+	atomic<VisibilityBound> lowest_visibility_bound;
 	//! The last commit timestamp
 	atomic<transaction_t> last_commit;
-	//! The currently active checkpoint
-	atomic<transaction_t> active_checkpoint;
+	//! The currently active checkpoint, zero when none is running
+	atomic<idx_t> active_checkpoint;
+	//! Source of checkpoint identities
+	atomic<idx_t> next_checkpoint_id = {0};
 	//! Set of currently running transactions
 	vector<unique_ptr<DuckTransaction>> active_transactions;
 	//! Set of recently committed transactions
 	vector<unique_ptr<DuckTransaction>> recently_committed_transactions;
 	//! The lock used for transaction operations
 	mutex transaction_lock;
-	// Start Anybase changes
+	//begin Anybase changes
 	CommitVersionManager commit_version_manager;
 	CommitHLC checkpoint_hlc;
-	// End Anybase changes
+	//end Anybase changes
 	//! The checkpoint lock
 	StorageLock checkpoint_lock;
 	//! The vacuum lock - necessary to start vacuum operations

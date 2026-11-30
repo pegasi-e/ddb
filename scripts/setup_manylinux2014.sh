@@ -1,4 +1,5 @@
 #!/bin/bash
+# //begin Anybase changes
 
 # This script is used to setup the additional dependencies required by duckdb
 # for the manylinux2014 image. The reason for this to exist in a script is firstly to be able to
@@ -77,3 +78,4 @@ for var in "$@"
 do
     install_deps $var
 done
+# //end Anybase changes

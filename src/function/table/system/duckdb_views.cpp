@@ -4,6 +4,7 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/view_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/function/table/system_catalog_scanner.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
 
@@ -16,10 +17,11 @@ struct DuckDBViewsData : public GlobalTableFunctionState {
 	vector<reference<CatalogEntry>> entries;
 	vector<ColumnIndex> column_ids;
 	idx_t offset;
+	SystemCatalogScannerStats stats;
 };
 
 static unique_ptr<FunctionData> DuckDBViewsBind(ClientContext &context, TableFunctionBindInput &input,
-                                                vector<LogicalType> &return_types, vector<string> &names) {
+                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
 	names.emplace_back("database_name");
 	return_types.emplace_back(LogicalType::VARCHAR);
 
@@ -59,18 +61,14 @@ static unique_ptr<FunctionData> DuckDBViewsBind(ClientContext &context, TableFun
 	names.emplace_back("is_bound");
 	return_types.emplace_back(LogicalType::BOOLEAN);
 
-	return nullptr;
+	return SystemCatalogScanner::CreateBindData(names, return_types, "view_name", "view_oid");
 }
 
 unique_ptr<GlobalTableFunctionState> DuckDBViewsInit(ClientContext &context, TableFunctionInitInput &input) {
 	auto result = make_uniq<DuckDBViewsData>();
 
-	// scan all the schemas for tables and collect them and collect them
-	auto schemas = Catalog::GetAllSchemas(context);
-	for (auto &schema : schemas) {
-		schema.get().Scan(context, CatalogType::VIEW_ENTRY,
-		                  [&](CatalogEntry &entry) { result->entries.push_back(entry); });
-	};
+	// collect the views that survive the pushed-down filters
+	result->entries = SystemCatalogScanner::GetEntries(context, input, CatalogType::VIEW_ENTRY, result->stats);
 	result->column_ids = input.column_indexes;
 	return std::move(result);
 }
@@ -94,46 +92,47 @@ void DuckDBViewsFunction(ClientContext &context, TableFunctionInput &data_p, Dat
 
 		for (idx_t c = 0; c < data.column_ids.size(); c++) {
 			auto column_id = data.column_ids[c].GetPrimaryIndex();
+			auto &col_vector = output.data[c];
 			switch (column_id) {
 			case 0:
 				// database_name, VARCHAR
-				output.SetValue(c, count, view.catalog.GetName());
+				col_vector.Append(Value(view.catalog.GetName()));
 				break;
 			case 1:
 				// database_oid, BIGINT
-				output.SetValue(c, count, Value::BIGINT(NumericCast<int64_t>(view.catalog.GetOid())));
+				col_vector.Append(Value::BIGINT(NumericCast<int64_t>(view.catalog.GetOid())));
 				break;
 			case 2:
 				// schema_name, LogicalType::VARCHAR
-				output.SetValue(c, count, Value(view.schema.name));
+				col_vector.Append(Value(view.schema.name));
 				break;
 			case 3:
 				// schema_oid, LogicalType::BIGINT
-				output.SetValue(c, count, Value::BIGINT(NumericCast<int64_t>(view.schema.oid)));
+				col_vector.Append(Value::BIGINT(NumericCast<int64_t>(view.schema.oid)));
 				break;
 			case 4:
 				// view_name, LogicalType::VARCHAR
-				output.SetValue(c, count, Value(view.name));
+				col_vector.Append(Value(view.name));
 				break;
 			case 5:
 				// view_oid, LogicalType::BIGINT
-				output.SetValue(c, count, Value::BIGINT(NumericCast<int64_t>(view.oid)));
+				col_vector.Append(Value::BIGINT(NumericCast<int64_t>(view.oid)));
 				break;
 			case 6:
-				// comment, LogicalType::VARCHARs
-				output.SetValue(c, count, Value(view.comment));
+				// comment, LogicalType::VARCHAR
+				col_vector.Append(Value(view.comment));
 				break;
 			case 7:
 				// tags, LogicalType::MAP(LogicalType::VARCHAR, LogicalType::VARCHAR)
-				output.SetValue(c, count, Value::MAP(view.tags));
+				col_vector.Append(Value::MAP(view.tags));
 				break;
 			case 8:
 				// internal, LogicalType::BOOLEAN
-				output.SetValue(c, count, Value::BOOLEAN(view.internal));
+				col_vector.Append(Value::BOOLEAN(view.internal));
 				break;
 			case 9:
 				// temporary, LogicalType::BOOLEAN
-				output.SetValue(c, count, Value::BOOLEAN(view.temporary));
+				col_vector.Append(Value::BOOLEAN(view.temporary));
 				break;
 			case 10: {
 				// column_count, LogicalType::BIGINT
@@ -143,17 +142,17 @@ void DuckDBViewsFunction(ClientContext &context, TableFunctionInput &data_p, Dat
 				if (columns) {
 					column_count = Value::BIGINT(NumericCast<int64_t>(columns->types.size()));
 				}
-				output.SetValue(c, count, column_count);
+				col_vector.Append(column_count);
 				break;
 			}
 			case 11:
 				// sql, LogicalType::VARCHAR
-				output.SetValue(c, count, Value(view.ToSQL()));
+				col_vector.Append(Value(view.ToSQL()));
 				break;
 			case 12: {
 				// is_bound, LogicalType::BOOLEAN
 				auto columns = view.GetColumnInfo();
-				output.SetValue(c, count, Value::BOOLEAN(columns.get()));
+				col_vector.Append(Value::BOOLEAN(columns.get()));
 				break;
 			}
 			default:
@@ -162,12 +161,17 @@ void DuckDBViewsFunction(ClientContext &context, TableFunctionInput &data_p, Dat
 		}
 		count++;
 	}
-	output.SetCardinality(count);
+}
+
+static void DuckDBViewsGetMetrics(TableFunctionGetMetricsInput &input) {
+	SystemCatalogScanner::ReportMetrics(input, input.global_state->Cast<DuckDBViewsData>().stats);
 }
 
 void DuckDBViewsFun::RegisterFunction(BuiltinFunctions &set) {
 	TableFunction duckdb_views("duckdb_views", {}, DuckDBViewsFunction, DuckDBViewsBind, DuckDBViewsInit);
 	duckdb_views.projection_pushdown = true;
+	SystemCatalogScanner::RegisterPushdown(duckdb_views);
+	duckdb_views.get_metrics = DuckDBViewsGetMetrics;
 	set.AddFunction(std::move(duckdb_views));
 }
 

@@ -5,9 +5,11 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/transaction/transaction_manager.hpp"
-// Start Anybase changes
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/main/secret/secret_storage.hpp"
+//begin Anybase changes
 #include "duckdb/transaction/duck_transaction_manager.hpp"
-// End Anybase changes
+//end Anybase changes
 
 namespace duckdb {
 
@@ -17,6 +19,8 @@ MetaTransaction::MetaTransaction(ClientContext &context_p, timestamp_t start_tim
       transaction_validity(*context_p.db), active_query(MAXIMUM_QUERY_ID), modified_database(nullptr),
       is_read_only(false) {
 }
+
+MetaTransaction::~MetaTransaction() = default;
 
 MetaTransaction &MetaTransaction::Get(ClientContext &context) {
 	return context.transaction.ActiveTransaction();
@@ -68,8 +72,12 @@ Transaction &MetaTransaction::GetTransaction(AttachedDatabase &db) {
 #ifdef DEBUG
 		VerifyAllTransactionsUnique(db, all_transactions);
 #endif
-		all_transactions.push_back(db);
+		// Rollback looks every entry of all_transactions up in transactions, so the two must not get out of sync:
+		// reserve first, then insert, so that a failing allocation happens before either is modified and the
+		// push_back that follows cannot allocate.
+		all_transactions.reserve(all_transactions.size() + 1);
 		transactions.insert(make_pair(reference<AttachedDatabase>(db), TransactionReference(new_transaction)));
+		all_transactions.push_back(db);
 		auto shared_db = db.shared_from_this();
 		UseDatabase(shared_db);
 
@@ -112,7 +120,7 @@ Transaction &Transaction::Get(ClientContext &context, Catalog &catalog) {
 }
 
 ErrorData MetaTransaction::Commit() {
-	// Start Anybase changes
+	//begin Anybase changes
 	return Commit(nullptr);
 }
 
@@ -120,7 +128,7 @@ ErrorData MetaTransaction::Commit(CommitHLC *out_commit_hlc) {
 	if (out_commit_hlc) {
 		*out_commit_hlc = CommitHLC();
 	}
-	// End Anybase changes
+	//end Anybase changes
 	ErrorData error;
 #ifdef DEBUG
 	reference_set_t<AttachedDatabase> committed_tx;
@@ -153,14 +161,14 @@ ErrorData MetaTransaction::Commit(CommitHLC *out_commit_hlc) {
 		try {
 			if (!error.HasError()) {
 				// Commit the transaction.
-				// Start Anybase changes
+				//begin Anybase changes
 				if (out_commit_hlc && modified_database.get() == &db &&
 				    transaction_manager.IsDuckTransactionManager()) {
 					error = DuckTransactionManager::Get(db).CommitTransaction(context, transaction, out_commit_hlc);
 				} else {
 					error = transaction_manager.CommitTransaction(context, transaction);
 				}
-				// End Anybase changes
+				//end Anybase changes
 				transaction_ref.state = error.HasError() ? TransactionState::ROLLED_BACK : TransactionState::COMMITTED;
 			} else {
 				// Rollback due to previous error.
@@ -209,7 +217,7 @@ void MetaTransaction::Finalize() {
 	for (auto &database : referenced_databases) {
 		// If the use count is down to one, then we already detached the database.
 		// That means new transactions can no longer obtain a shared pointer to it.
-		AttachedDatabase::InvokeCloseIfLastReference(database.second);
+		AttachedDatabase::InvokeCloseIfLastReference(database.second, context);
 	}
 }
 
@@ -225,7 +233,7 @@ void MetaTransaction::SetActiveQuery(transaction_t query_number) {
 	}
 }
 
-optional_ptr<AttachedDatabase> MetaTransaction::GetReferencedDatabase(const string &name) {
+optional_ptr<AttachedDatabase> MetaTransaction::GetReferencedDatabase(const Identifier &name) {
 	lock_guard<mutex> guard(referenced_database_lock);
 	auto entry = used_databases.find(name);
 	if (entry != used_databases.end()) {
@@ -234,10 +242,10 @@ optional_ptr<AttachedDatabase> MetaTransaction::GetReferencedDatabase(const stri
 	return nullptr;
 }
 
-shared_ptr<AttachedDatabase> MetaTransaction::GetReferencedDatabaseOwning(const string &name) {
+shared_ptr<AttachedDatabase> MetaTransaction::GetReferencedDatabaseOwning(const Identifier &name) {
 	lock_guard<mutex> guard(referenced_database_lock);
 	for (auto &entry : referenced_databases) {
-		if (StringUtil::CIEquals(entry.first.get().name, name)) {
+		if (entry.first.get().name == name) {
 			return entry.second;
 		}
 	}
@@ -256,9 +264,10 @@ AttachedDatabase &MetaTransaction::UseDatabase(shared_ptr<AttachedDatabase> &dat
 	if (entry == referenced_databases.end()) {
 		auto used_entry = used_databases.emplace(db_ref.GetName(), db_ref);
 		if (!used_entry.second) {
-			// return used_entry.first->second.get();
-			throw InternalException(
-			    "Database name %s was already used by a different database for this meta transaction",
+			// e.g. a database was detached and another one attached under the same name in this transaction
+			throw TransactionException(
+			    "Database name %s was already used by a different database in this transaction - commit or roll back "
+			    "the transaction before using the name for another database",
 			    db_ref.GetName());
 		}
 		referenced_databases.emplace(reference<AttachedDatabase>(db_ref), database);
@@ -267,8 +276,9 @@ AttachedDatabase &MetaTransaction::UseDatabase(shared_ptr<AttachedDatabase> &dat
 }
 
 void MetaTransaction::ModifyDatabase(AttachedDatabase &db, DatabaseModificationType modification) {
-	if (IsReadOnly()) {
-		throw TransactionException("Cannot write to database \"%s\" - transaction is launched in read-only mode",
+	// Temporary objects are private to the connection, so a read-only transaction may still write them
+	if (IsReadOnly() && !db.IsTemporary()) {
+		throw TransactionException("Cannot write to database %s - transaction is launched in read-only mode",
 		                           db.GetName());
 	}
 	auto &transaction = GetTransaction(db);
@@ -286,21 +296,19 @@ void MetaTransaction::ModifyDatabase(AttachedDatabase &db, DatabaseModificationT
 	}
 	if (&db != modified_database.get()) {
 		throw TransactionException(
-		    "Attempting to write to database \"%s\" in a transaction that has already modified database \"%s\" - a "
+		    "Attempting to write to database %s in a transaction that has already modified database %s - a "
 		    "single transaction can only write to a single attached database.",
 		    db.GetName(), modified_database->GetName());
 	}
 }
 
-// start Anybase changes
+//begin Anybase changes
 MetaTransaction::MetaTransaction(ClientContext &context_p, timestamp_t start_timestamp_p,
-		transaction_t transaction_id_p,
-		timestamp_t meta_start,
-		transaction_t meta_transaction_id)
-	: context(context_p), start_timestamp(start_timestamp_p), global_transaction_id(transaction_id_p),
-		 transaction_validity(*context_p.db), active_query(MAXIMUM_QUERY_ID), modified_database(nullptr),
-		 is_read_only(false), meta_start_timestamp(meta_start), meta_global_transaction_id(meta_transaction_id) {
-
+                                 transaction_t transaction_id_p, timestamp_t meta_start,
+                                 transaction_t meta_transaction_id)
+    : context(context_p), start_timestamp(start_timestamp_p), global_transaction_id(transaction_id_p),
+      transaction_validity(*context_p.db), active_query(MAXIMUM_QUERY_ID), modified_database(nullptr),
+      is_read_only(false), meta_start_timestamp(meta_start), meta_global_transaction_id(meta_transaction_id) {
 }
-// end Anybase changes
+//end Anybase changes
 } // namespace duckdb

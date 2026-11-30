@@ -1,4 +1,5 @@
 #include "duckdb/common/arrow/arrow_appender.hpp"
+#include "duckdb/common/arrow/arrow_type_extension.hpp"
 #include "duckdb/common/arrow/arrow_buffer.hpp"
 #include "duckdb/common/vector.hpp"
 #include "duckdb/common/array.hpp"
@@ -40,19 +41,28 @@ void ArrowAppender::Append(DataChunk &input, const idx_t from, const idx_t to, c
 	for (idx_t i = 0; i < input.ColumnCount(); i++) {
 		root_data[i]->AppendChild(input.data[i], from, to, input_size);
 	}
+	//begin Anybase changes
 	row_count += to - from;
 }
 
-// start Anybase changes
-void ArrowAppender::Append(DataChunk &input, idx_t arrayIndex, idx_t column_index, idx_t from, idx_t to, idx_t input_size) {
+void ArrowAppender::Append(DataChunk &input, idx_t arrayIndex, idx_t column_index, idx_t from, idx_t to,
+                           idx_t input_size) {
 	D_ASSERT(to >= from);
 	root_data[arrayIndex]->append_vector(*root_data[arrayIndex], input.data[column_index], from, to, input_size);
+	//end Anybase changes
 	row_count += to - from;
 }
-// end Anybase changes
 
 idx_t ArrowAppender::RowCount() const {
 	return row_count;
+}
+
+idx_t ArrowAppender::ByteSize() const {
+	idx_t bytes = 0;
+	for (auto &data : root_data) {
+		bytes += data->ByteSize();
+	}
+	return bytes;
 }
 
 void ArrowAppender::ReleaseArray(ArrowArray *array) {
@@ -95,7 +105,16 @@ ArrowArray *ArrowAppender::FinalizeChild(const LogicalType &type, unique_ptr<Arr
 	result->buffers[0] = append_data.GetValidityBuffer().data();
 
 	if (append_data.finalize) {
-		append_data.finalize(append_data, type, result.get());
+		// An extension type's appender tree was initialized (and appended) with the extension's INTERNAL
+		// (storage) type — see InitializeChild — so it must also be finalized with that type: a nested
+		// finalizer (struct/list/map) sizes its child walk from the type it is given, and the LOGICAL
+		// type's shape need not match the storage-built child_data (e.g. a canonical Arrow extension over
+		// struct storage whose logical type has a different child count).
+		if (append_data.extension_data) {
+			append_data.finalize(append_data, append_data.extension_data->GetInternalType(), result.get());
+		} else {
+			append_data.finalize(append_data, type, result.get());
+		}
 	}
 
 	append_data.array = std::move(result);
@@ -176,20 +195,20 @@ static void InitializeFunctionPointers(ArrowAppendData &append_data, const Logic
 	case LogicalTypeId::TIMESTAMP:
 	case LogicalTypeId::TIMESTAMP_NS:
 	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::TIMESTAMP_TZ_NS:
 	case LogicalTypeId::BIGINT:
 		InitializeAppenderForType<ArrowScalarData<int64_t>>(append_data);
 		break;
 	case LogicalTypeId::UUID:
-// start Anybase changes
+		//begin Anybase changes
 		if (append_data.options.uuid_as_binary_array) {
 			if (append_data.options.arrow_offset_size == ArrowOffsetSize::LARGE) {
 				InitializeAppenderForType<ArrowVarcharData<hugeint_t, ArrowUUIDBinaryConverter>>(append_data);
 			} else {
 				InitializeAppenderForType<ArrowVarcharData<hugeint_t, ArrowUUIDBinaryConverter, int32_t>>(append_data);
 			}
-		} else
-// end Anybase changes
-		if (append_data.options.arrow_lossless_conversion) {
+		} else if (append_data.options.arrow_lossless_conversion) {
+		//end Anybase changes
 			InitializeAppenderForType<ArrowScalarData<hugeint_t, hugeint_t, ArrowUUIDBlobConverter>>(append_data);
 		} else {
 			if (append_data.options.arrow_offset_size == ArrowOffsetSize::LARGE) {
@@ -290,6 +309,7 @@ static void InitializeFunctionPointers(ArrowAppendData &append_data, const Logic
 		InitializeAppenderForType<ArrowUnionData>(append_data);
 		break;
 	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::TUPLE:
 		InitializeAppenderForType<ArrowStructData>(append_data);
 		break;
 	case LogicalTypeId::ARRAY:

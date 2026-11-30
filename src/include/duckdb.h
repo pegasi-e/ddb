@@ -282,6 +282,9 @@ typedef enum DUCKDB_TYPE {
 
 	//! VARIANT type
 	DUCKDB_TYPE_VARIANT = 41,
+
+	//! duckdb_timestamp (nanoseconds)
+	DUCKDB_TYPE_TIMESTAMP_TZ_NS = 42,
 } DUCKDB_TYPE;
 
 /*!
@@ -399,7 +402,9 @@ typedef enum duckdb_error_type {
 	DUCKDB_ERROR_MISSING_EXTENSION = 39,
 	DUCKDB_ERROR_AUTOLOAD = 40,
 	DUCKDB_ERROR_SEQUENCE = 41,
+	DUCKDB_ERROR_DATA_CORRUPTION = 43,
 	DUCKDB_INVALID_CONFIGURATION = 42,
+	DUCKDB_ERROR_RESOURCE_IN_USE = 44,
 } duckdb_error_type;
 
 /*!
@@ -1603,6 +1608,8 @@ DUCKDB_C_API duckdb_date_struct duckdb_from_date(duckdb_date date);
 /*!
  * Re-compose a `duckdb_date` from year, month and date (`duckdb_date_struct`).
  *
+ * If the year, month and day do not form a valid date the result will be 0.
+ *
  * history:
  * - stable: v0.2.9
  *
@@ -1696,6 +1703,8 @@ DUCKDB_C_API duckdb_timestamp_struct duckdb_from_timestamp(duckdb_timestamp ts);
 #if DUCKDB_API_VERSION_AT_LEAST(0, 2, 9)
 /*!
  * Re-compose a `duckdb_timestamp` from a duckdb_timestamp_struct.
+ *
+ * If the date is not valid or the timestamp is out of range the result will be 0.
  *
  * history:
  * - stable: v0.2.9
@@ -2240,10 +2249,10 @@ DUCKDB_C_API duckdb_error_data duckdb_appender_error_data(duckdb_appender append
 
 #if DUCKDB_API_VERSION_AT_LEAST(0, 2, 5)
 /*!
- * Flush the appender to the table, forcing the cache of the appender to be cleared. If flushing the data triggers a
- * constraint violation or any other error, then all data is invalidated, and this function returns DuckDBError. It is
- * not possible to append more values. Call duckdb_appender_error_data to obtain the error data followed by
- * duckdb_appender_destroy to destroy the invalidated appender.
+ * Flush the appender to the table, forcing the cache of the appender to be cleared. Requires a connection with no open
+ * result. If flushing the data triggers a constraint violation or any other error, then all data is invalidated, and
+ * this function returns DuckDBError. It is not possible to append more values. Call duckdb_appender_error_data to
+ * obtain the error data followed by duckdb_appender_destroy to destroy the invalidated appender.
  *
  * history:
  * - stable: v0.2.5
@@ -5624,6 +5633,14 @@ DUCKDB_C_API duckdb_state duckdb_pending_prepared(duckdb_prepared_statement prep
 /*!
  * Closes the pending result and de-allocates all memory allocated for the result.
  *
+ * Destroying a pending result whose statement has not completed aborts the statement. On autocommit, its writes are
+ * rolled back. Inside a transaction, a statement that may write invalidates the transaction, and a read-only statement
+ * just stops. Until the statement has completed, preparing or running another statement on the connection fails with
+ * `DUCKDB_ERROR_RESOURCE_IN_USE` and leaves it untouched. `duckdb_pending_execution_is_finished` reporting true does
+ * not mean that the statement completed. To make sure a statement takes effect, complete it before destroying the
+ * pending result: call `duckdb_execute_pending`, and fetch a streaming result until `duckdb_fetch_chunk` returns NULL.
+ * A NULL chunk is also returned on an error, so check `duckdb_result_error` afterwards.
+ *
  * history:
  * - stable: v0.5.0
  *
@@ -6497,6 +6514,13 @@ DUCKDB_C_API duckdb_state duckdb_query(duckdb_connection connection, const char 
 
 /*!
  * Closes the result and de-allocates all memory allocated for that result.
+ *
+ * Destroying a streaming result whose statement has not completed aborts the statement. On autocommit, its writes are
+ * rolled back. Inside a transaction, a statement that may write invalidates the transaction, and a read-only statement
+ * just stops. Until the statement has completed, preparing or running another statement on the connection fails with
+ * `DUCKDB_ERROR_RESOURCE_IN_USE` and leaves it untouched. To make sure the statement takes effect, complete it by
+ * fetching until `duckdb_fetch_chunk` returns NULL before destroying the result. A NULL chunk is also returned on an
+ * error, so check `duckdb_result_error` afterwards.
  *
  * history:
  * - stable: v0.1.0
@@ -8762,6 +8786,20 @@ DUCKDB_C_API duckdb_value duckdb_create_timestamp(duckdb_timestamp input);
 DUCKDB_C_API duckdb_value duckdb_create_timestamp_tz(duckdb_timestamp input);
 #endif
 
+#if DUCKDB_API_VERSION_AT_LEAST(1, 5, 6)
+/*!
+ * Creates a TIMESTAMP_TZ_NS value from a duckdb_timestamp_ns
+ *
+ * history:
+ * - unstable: v1.5.4
+ * - stable: v1.5.6
+ *
+ * @param input The duckdb_timestamp_ns value
+ * @return duckdb_value
+ */
+DUCKDB_C_API duckdb_value duckdb_create_timestamp_tz_ns(duckdb_timestamp_ns input);
+#endif
+
 #if DUCKDB_API_VERSION_AT_LEAST(1, 2, 0)
 /*!
  * Creates a TIMESTAMP_S value from a duckdb_timestamp_s
@@ -9126,6 +9164,20 @@ DUCKDB_C_API duckdb_timestamp duckdb_get_timestamp(duckdb_value val);
  * @return duckdb_timestamp
  */
 DUCKDB_C_API duckdb_timestamp duckdb_get_timestamp_tz(duckdb_value val);
+#endif
+
+#if DUCKDB_API_VERSION_AT_LEAST(1, 5, 6)
+/*!
+ * Returns the TIMESTAMP_TZ_NS value of the given value.
+ *
+ * history:
+ * - unstable: v1.5.4
+ * - stable: v1.5.6
+ *
+ * @param val A duckdb_value containing a TIMESTAMP_TZ_NS
+ * @return duckdb_timestamp_ns
+ */
+DUCKDB_C_API duckdb_timestamp_ns duckdb_get_timestamp_tz_ns(duckdb_value val);
 #endif
 
 #if DUCKDB_API_VERSION_AT_LEAST(1, 2, 0)
@@ -10336,19 +10388,25 @@ struct duckdb_extension_access {
 	//! Fetch the API struct pointer.
 	const void *(*get_api)(duckdb_extension_info info, const char *version);
 };
-// start Anybase changes
+
+//begin Anybase changes
 //===--------------------------------------------------------------------===//
 // Anybase API functions
 //===--------------------------------------------------------------------===//
 DUCKDB_C_API uint64_t duckdb_get_hlc_timestamp();
 DUCKDB_C_API void duckdb_set_hlc_timestamp(uint64_t ts);
-DUCKDB_C_API idx_t duckdb_get_table_version(duckdb_connection connection, const char *schema, const char *table, char **error);
-DUCKDB_C_API idx_t duckdb_get_column_version(duckdb_connection connection, const char *schema, const char *table, const char *column, char **error);
-DUCKDB_C_API duckdb_state duckdb_get_table_and_column_versions(duckdb_connection connection, const char *schema, const char *table,
-                                                  const char *const *columns, idx_t column_count, idx_t *out_versions,
-                                                  idx_t *out_table_version, char **error);
-DUCKDB_C_API idx_t duckdb_estimated_row_count(duckdb_connection connection, const char *catalog, const char *schema, const char *table, char **error);
-DUCKDB_C_API duckdb_state duckdb_begin_transaction(duckdb_connection connection, int64_t micro_seconds, uint64_t sequence, char **error);
+DUCKDB_C_API idx_t duckdb_get_table_version(duckdb_connection connection, const char *schema, const char *table,
+                                            char **error);
+DUCKDB_C_API idx_t duckdb_get_column_version(duckdb_connection connection, const char *schema, const char *table,
+                                             const char *column, char **error);
+DUCKDB_C_API duckdb_state duckdb_get_table_and_column_versions(duckdb_connection connection, const char *schema,
+                                                               const char *table, const char *const *columns,
+                                                               idx_t column_count, idx_t *out_versions,
+                                                               idx_t *out_table_version, char **error);
+DUCKDB_C_API idx_t duckdb_estimated_row_count(duckdb_connection connection, const char *catalog, const char *schema,
+                                              const char *table, char **error);
+DUCKDB_C_API duckdb_state duckdb_begin_transaction(duckdb_connection connection, int64_t micro_seconds,
+                                                   uint64_t sequence, char **error);
 
 /*!
 Creates a new DataChunk that copy a given DataChunk
@@ -10358,12 +10416,18 @@ Creates a new DataChunk that copy a given DataChunk
  */
 DUCKDB_C_API duckdb_data_chunk duckdb_create_data_chunk_copy(duckdb_data_chunk *chunk);
 DUCKDB_C_API duckdb_state duckdb_result_to_arrow(duckdb_result *result, duckdb_arrow_array *out_array);
-DUCKDB_C_API duckdb_state duckdb_result_chunk_arrow_array(duckdb_result *result, duckdb_data_chunk chunk, duckdb_arrow_array *out_array);
-DUCKDB_C_API duckdb_state duckdb_result_get_chuck_as_arrow(duckdb_result *result, idx_t chunk_index, duckdb_arrow_array *out_array);
+DUCKDB_C_API duckdb_state duckdb_result_chunk_arrow_array(duckdb_result *result, duckdb_data_chunk chunk,
+                                                          duckdb_arrow_array *out_array);
+DUCKDB_C_API duckdb_state duckdb_result_get_chuck_as_arrow(duckdb_result *result, idx_t chunk_index,
+                                                           duckdb_arrow_array *out_array);
 DUCKDB_C_API duckdb_arrow_options duckdb_arrow_options_with_binary_uuid(duckdb_result *result);
-DUCKDB_C_API duckdb_state duckdb_data_chunks_to_arrow_array(duckdb_result result, duckdb_data_chunk *chunks, idx_t number_of_chunks, duckdb_arrow_array *out_array);
-DUCKDB_C_API duckdb_state duckdb_data_chunk_column_to_arrow_array(duckdb_connection connection, duckdb_data_chunk *chunks, idx_t number_of_chunks, idx_t column_index, duckdb_arrow_array *out_array);
-DUCKDB_C_API duckdb_error_data duckdb_append_arrow(duckdb_connection connection, duckdb_appender appender, struct ArrowArray *arrow_array, struct ArrowSchema *schema);
+DUCKDB_C_API duckdb_state duckdb_data_chunks_to_arrow_array(duckdb_result result, duckdb_data_chunk *chunks,
+                                                            idx_t number_of_chunks, duckdb_arrow_array *out_array);
+DUCKDB_C_API duckdb_state duckdb_data_chunk_column_to_arrow_array(duckdb_connection connection,
+                                                                  duckdb_data_chunk *chunks, idx_t number_of_chunks,
+                                                                  idx_t column_index, duckdb_arrow_array *out_array);
+DUCKDB_C_API duckdb_error_data duckdb_append_arrow(duckdb_connection connection, duckdb_appender appender,
+                                                   struct ArrowArray *arrow_array, struct ArrowSchema *schema);
 
 /*!
 Creates an merger object that allows upsert style merges with existing data while appending new data.
@@ -10377,15 +10441,16 @@ Note that the object must be destroyed with `duckdb_appender_destroy`.
 * @param out_appender The resulting appender object.
 * @returns `DuckDBSuccess` on success or `DuckDBError` on failure.
 */
-DUCKDB_C_API duckdb_state duckdb_merger_create_ext(duckdb_connection connection, const char *catalog, const char *schema,
-											 const char *table, duckdb_appender *out_appender);
+DUCKDB_C_API duckdb_state duckdb_merger_create_ext(duckdb_connection connection, const char *catalog,
+                                                   const char *schema, const char *table,
+                                                   duckdb_appender *out_appender);
 
 /*!
  * Commits an explicit transaction and returns the HLC assigned to that specific commit atomically.
  * The HLC belongs to the DuckDB database modified by the transaction, even if it is not the default database.
  * Empty/read-only transactions commit successfully with out_has_commit_hlc false and both values zero.
  * Temporary-only changes do not produce a database commit HLC through this API.
- * Outstanding pending/streaming query results are closed before committing, as with SQL COMMIT.
+ * Outstanding pending/streaming query results cause refusal without committing, as with SQL COMMIT.
  * On failure, the outputs are false/zero. An aborted transaction is rolled back and returns DuckDBError.
  * Errors during post-commit checkpointing can be reported after the transaction has committed, as with SQL COMMIT.
  * @param connection Connection with an explicit transaction.
@@ -10396,7 +10461,7 @@ DUCKDB_C_API duckdb_state duckdb_merger_create_ext(duckdb_connection connection,
  * @return DuckDBSuccess on success or DuckDBError on failure.
  */
 DUCKDB_C_API duckdb_state duckdb_commit_transaction(duckdb_connection connection, int64_t *out_timestamp,
-                                                  uint64_t *out_sequence, bool *out_has_commit_hlc, char **out_error);
+                                                    uint64_t *out_sequence, bool *out_has_commit_hlc, char **out_error);
 
 /*!
  * Retrieves the current commit timestamp and sequence number from the database connection.
@@ -10406,7 +10471,7 @@ DUCKDB_C_API duckdb_state duckdb_commit_transaction(duckdb_connection connection
  * @return `DuckDBSuccess` on success or `DuckDBError` on failure.
  */
 DUCKDB_C_API duckdb_state duckdb_get_commit_hlc(duckdb_connection connection, int64_t *out_timestamp,
-												uint64_t *out_sequence);
+                                                uint64_t *out_sequence);
 
 /*!
  * Replaces the connection's default database commit HLC, including with an earlier value.
@@ -10423,7 +10488,7 @@ DUCKDB_C_API duckdb_state duckdb_get_commit_hlc(duckdb_connection connection, in
  * @return DuckDBSuccess on success or DuckDBError on failure.
  */
 DUCKDB_C_API duckdb_state duckdb_set_commit_hlc(duckdb_connection connection, int64_t timestamp, uint64_t sequence,
-                                             char **out_error);
+                                                char **out_error);
 
 /*!
 Creates an merger object that allows upsert style merges with existing data while appending new data.
@@ -10436,17 +10501,20 @@ Note that the object must be destroyed with `duckdb_appender_destroy`.
 * @param out_appender The resulting appender object.
 * @returns `DuckDBSuccess` on success or `DuckDBError` on failure.
 */
-DUCKDB_C_API duckdb_state duckdb_merger_create(duckdb_connection connection, const char *schema,
-											  const char *table, duckdb_appender *out_appender);
+DUCKDB_C_API duckdb_state duckdb_merger_create(duckdb_connection connection, const char *schema, const char *table,
+                                               duckdb_appender *out_appender);
 
 typedef struct _duckdb_arrow_appender {
 	void *internal_ptr;
-} * duckdb_arrow_appender;
+} *duckdb_arrow_appender;
 
-DUCKDB_C_API duckdb_state duckdb_create_arrow_appender(duckdb_result *result, duckdb_arrow_appender *out_arrow_appender);
+DUCKDB_C_API duckdb_state duckdb_create_arrow_appender(duckdb_result *result,
+                                                       duckdb_arrow_appender *out_arrow_appender);
 DUCKDB_C_API duckdb_state duckdb_arrow_appender_destroy(duckdb_arrow_appender *arrow_appender);
-DUCKDB_C_API duckdb_state duckdb_arrow_appender_append_chunk(duckdb_arrow_appender arrow_appender, duckdb_data_chunk chunk);
-DUCKDB_C_API duckdb_state duckdb_arrow_appender_finalize(duckdb_arrow_appender arrow_appender, duckdb_arrow_array *rrow_array);
+DUCKDB_C_API duckdb_state duckdb_arrow_appender_append_chunk(duckdb_arrow_appender arrow_appender,
+                                                             duckdb_data_chunk chunk);
+DUCKDB_C_API duckdb_state duckdb_arrow_appender_finalize(duckdb_arrow_appender arrow_appender,
+                                                         duckdb_arrow_array *rrow_array);
 
 //===--------------------------------------------------------------------===//
 // Change Data Capture types
@@ -10466,24 +10534,15 @@ typedef enum CDC_EVENT_TYPE {
 //! transaction_id is "transaction start time in Unix microseconds:transaction sequence number".
 //! commit_hlc is "commit timestamp in Unix microseconds:commit sequence number".
 //! Both strings are identical across events in a transaction and valid only during the callback.
-typedef void (*duckdb_change_data_capture_callback_t)(
-	cdc_event_type type,
-	const char *transaction_id,
-	const char *commit_hlc,
-	idx_t column_count,
-	idx_t table_version,
-	idx_t *updated_column_index,
-	const char *table_name,
-	const char **column_names,
-	idx_t *column_versions,
-	duckdb_data_chunk values,
-	duckdb_data_chunk previous_values
-	);
+typedef void (*duckdb_change_data_capture_callback_t)(cdc_event_type type, const char *transaction_id,
+                                                      const char *commit_hlc, idx_t column_count, idx_t table_version,
+                                                      idx_t *updated_column_index, const char *table_name,
+                                                      const char **column_names, idx_t *column_versions,
+                                                      duckdb_data_chunk values, duckdb_data_chunk previous_values);
 
 DUCKDB_C_API void duckdb_set_cdc_callback(duckdb_database db, duckdb_change_data_capture_callback_t function);
-// end Anybase changes
 
-
+//end Anybase changes
 #ifdef __cplusplus
 }
 #endif

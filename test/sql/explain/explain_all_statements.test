@@ -3,10 +3,7 @@
 # group: [explain]
 
 statement ok
-pragma enable_verification
-
-statement ok
-explain PRAGMA enable_verification
+explain PRAGMA enable_checkpoint_on_shutdown
 
 statement ok
 explain CREATE TABLE integers(i INTEGER);
@@ -86,6 +83,21 @@ explain DROP TABLE integers
 
 statement ok
 explain CHECKPOINT
+
+statement ok
+explain TRUNCATE integers
+
+statement ok
+explain INSTALL json
+
+statement ok
+explain FORCE INSTALL json
+
+statement ok
+explain UPDATE EXTENSIONS
+
+statement ok
+explain UPDATE EXTENSIONS (json)
 
 statement ok
 explain BEGIN TRANSACTION

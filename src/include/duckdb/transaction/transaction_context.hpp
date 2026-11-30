@@ -7,6 +7,9 @@
 //===----------------------------------------------------------------------===//
 
 #pragma once
+//begin Anybase changes
+#include "duckdb/common/types/timestamp_base.hpp"
+//end Anybase changes
 
 #include "duckdb/common/assert.hpp"
 #include "duckdb/common/common.hpp"
@@ -21,10 +24,10 @@ class ClientContext;
 class MetaTransaction;
 class Transaction;
 class TransactionManager;
-struct timestamp_t;
-// Start Anybase changes
+//begin Anybase changes
+
 struct CommitHLC;
-// End Anybase changes
+//end Anybase changes
 
 //! The transaction context keeps track of all the information relating to the
 //! current transaction
@@ -61,9 +64,7 @@ public:
 	void ResetActiveQuery();
 	void SetActiveQuery(transaction_t query_number);
 
-	void SetInvalidationPolicy(TransactionInvalidationPolicy new_invalidation_policy) {
-		invalidation_policy = new_invalidation_policy;
-	};
+	void SetInvalidationPolicy(TransactionInvalidationPolicy new_invalidation_policy);
 	TransactionInvalidationPolicy GetInvalidationPolicy() {
 		return invalidation_policy;
 	};
@@ -84,12 +85,12 @@ private:
 	ErrorData autocheckpoint_error;
 
 	TransactionContext(const TransactionContext &) = delete;
+//begin Anybase changes
 
-// start Anybase changes
 public:
 	void Commit(CommitHLC *out_commit_hlc);
 	void BeginTransaction(timestamp_t timestamp, transaction_t sequenceNumber);
-// end Anybase changes
+//end Anybase changes
 };
 
 } // namespace duckdb

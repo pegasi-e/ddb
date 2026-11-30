@@ -1,15 +1,21 @@
 #include "duckdb/storage/storage_manager.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/common/enums/checkpoint_abort.hpp"
 #include "duckdb/common/file_system.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/common/thread.hpp"
+#include "duckdb/logging/logger.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_data.hpp"
+#include "duckdb/main/connection.hpp"
+#include "duckdb/main/query_profiler.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/valid_checker.hpp"
 #include "duckdb/storage/checkpoint_manager.hpp"
 #include "duckdb/storage/in_memory_block_manager.hpp"
-#include "duckdb/storage/object_cache.hpp"
 #include "duckdb/storage/single_file_block_manager.hpp"
 #include "duckdb/storage/storage_extension.hpp"
 #include "duckdb/storage/table/column_data.hpp"
@@ -17,7 +23,10 @@
 #include "duckdb/catalog/duck_catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
+#include "duckdb/transaction/duck_transaction.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/storage/table/data_table_info.hpp"
 #include "mbedtls_wrapper.hpp"
 #include "duckdb/common/path.hpp"
 
@@ -26,8 +35,8 @@ using SHA256State = duckdb_mbedtls::MbedTlsWrapper::SHA256State;
 
 void StorageOptions::SetEncryptionVersion(string &storage_version_user_provided) {
 	// storage version < v1.4.0
-	if (!storage_version.IsValid() ||
-	    storage_version.GetIndex() < SerializationCompatibility::FromString("v1.4.0").serialization_version) {
+	if (storage_version == StorageVersion::INVALID ||
+	    StorageManager::IsPriorToVersion(StorageVersion::V1_4_0, storage_version)) {
 		if (!storage_version_user_provided.empty()) {
 			throw InvalidInputException("Explicit provided STORAGE_VERSION (\"%s\") and ENCRYPTION_KEY (storage >= "
 			                            "v1.4.0) are not compatible",
@@ -43,13 +52,12 @@ void StorageOptions::SetEncryptionVersion(string &storage_version_user_provided)
 
 	switch (target_encryption_version) {
 	case EncryptionTypes::V0_1:
-		// storage version not explicitly set
-		if (!storage_version.IsValid() && storage_version_user_provided.empty()) {
-			storage_version = SerializationCompatibility::FromString("v1.5.0").serialization_version;
+		// without an explicit storage version, new files get the default on creation and existing files keep theirs
+		if (storage_version == StorageVersion::INVALID && storage_version_user_provided.empty()) {
 			break;
 		}
 		// storage version set, but v1.4.0 =< storage < v1.5.0
-		if (storage_version.GetIndex() < SerializationCompatibility::FromString("v1.5.0").serialization_version) {
+		if (StorageManager::IsPriorToVersion(StorageVersion::V1_5_0, storage_version)) {
 			if (!storage_version_user_provided.empty()) {
 				if (encryption_version == target_encryption_version) {
 					// encryption version is explicitly given, but not compatible with < v1.5.0
@@ -68,12 +76,7 @@ void StorageOptions::SetEncryptionVersion(string &storage_version_user_provided)
 		break;
 
 	case EncryptionTypes::V0_0:
-		// we set this to V0 to V1.5.0 if no explicit storage version provided
-		if (!storage_version.IsValid() && storage_version_user_provided.empty()) {
-			storage_version = SerializationCompatibility::FromString("v1.5.0").serialization_version;
-			break;
-		}
-		// if storage version is provided, we do nothing
+		// without an explicit storage version, new files get the default on creation and existing files keep theirs
 		break;
 	default:
 		throw InvalidConfigurationException("Encryption version is not set");
@@ -112,8 +115,7 @@ void StorageOptions::Initialize(unordered_map<string, Value> &options) {
 			row_group_size = entry.second.GetValue<uint64_t>();
 		} else if (entry.first == "storage_version") {
 			storage_version_user_provided = entry.second.ToString();
-			storage_version =
-			    SerializationCompatibility::FromString(storage_version_user_provided).serialization_version;
+			storage_version = StorageCompatibility::FromString(storage_version_user_provided).storage_version;
 		} else if (entry.first == "compress") {
 			if (entry.second.DefaultCastAs(LogicalType::BOOLEAN).GetValue<bool>()) {
 				compress_in_memory = CompressInMemory::COMPRESS;
@@ -122,6 +124,25 @@ void StorageOptions::Initialize(unordered_map<string, Value> &options) {
 			}
 		} else if (entry.first == "debug_encryption_version") {
 			encryption_version = EncryptionTypes::StringToVersion(entry.second.ToString());
+		} else if (entry.first == "io_mode") {
+			auto io_mode_str = StringUtil::Upper(entry.second.ToString());
+			if (io_mode_str == "BUFFERED_IO") {
+				io_mode = FileIOMode::BUFFERED_IO;
+			} else if (io_mode_str == "MMAP") {
+				io_mode = FileIOMode::MMAP;
+			} else if (io_mode_str == "DIRECT_IO") {
+				io_mode = FileIOMode::DIRECT_IO;
+			} else {
+				throw BinderException(
+				    "Unrecognized IO_MODE \"%s\". Valid values are 'BUFFERED_IO', 'MMAP', or 'DIRECT_IO'.",
+				    entry.second.ToString());
+			}
+		} else if (entry.first == "mmap_reserve_size") {
+			const auto reserve_size = DBConfig::ParseMemoryLimitOrMaximum(entry.second.ToString());
+			if (reserve_size > NumericCast<idx_t>(NumericLimits<int64_t>::Maximum())) {
+				throw BinderException("MMAP_RESERVE_SIZE \"%s\" is out of range", entry.second.ToString());
+			}
+			mmap_reserve_size = reserve_size;
 		} else {
 			throw BinderException("Unrecognized option for attach \"%s\"", entry.first);
 		}
@@ -135,7 +156,8 @@ void StorageOptions::Initialize(unordered_map<string, Value> &options) {
 }
 
 StorageManager::StorageManager(AttachedDatabase &db, string path_p, AttachOptions &options)
-    : db(db), path(std::move(path_p)), read_only(options.access_mode == AccessMode::READ_ONLY), wal_size(0) {
+    : db(db), path(std::move(path_p)), read_only(options.access_mode == AccessMode::READ_ONLY), wal_size(0),
+      prefetched_file(std::move(options.prefetched)) {
 	if (path.empty()) {
 		path = IN_MEMORY_PATH;
 		return;
@@ -160,10 +182,6 @@ DatabaseInstance &StorageManager::GetDatabase() {
 	return db.GetDatabase();
 }
 
-ObjectCache &ObjectCache::GetObjectCache(ClientContext &context) {
-	return context.db->GetObjectCache();
-}
-
 idx_t StorageManager::GetWALSize() {
 	return wal_size;
 }
@@ -174,6 +192,14 @@ void StorageManager::AddWALSize(idx_t size) {
 
 void StorageManager::SetWALSize(idx_t size) {
 	wal_size = size;
+}
+
+void StorageManager::MarkBufferedIndexReplays() {
+	buffered_index_replays = true;
+}
+
+bool StorageManager::HasBufferedIndexReplays() const {
+	return buffered_index_replays;
 }
 
 idx_t StorageManager::GetWALEntriesCount() const {
@@ -195,6 +221,32 @@ optional_ptr<WriteAheadLog> StorageManager::GetWAL() {
 	return wal.get();
 }
 
+// comparison used to see whether the storage version is compatible
+bool StorageManager::TargetAtLeastVersion(StorageVersion target_version, idx_t storage_version) {
+	if (storage_version < static_cast<idx_t>(target_version)) {
+		// storage version is lower then required storage version
+		return false;
+	}
+	return true;
+}
+
+// comparison used to see whether the storage version is compatible
+bool StorageManager::IsPriorToVersion(StorageVersion target_version, StorageVersion storage_version) {
+	if (storage_version < target_version) {
+		// storage version is lower then required storage version
+		return true;
+	}
+	return false;
+}
+
+bool StorageManager::TargetAtLeastVersion(StorageVersion target_version, StorageVersion storage_version) {
+	if (storage_version < target_version) {
+		// storage version is lower then required storage version
+		return false;
+	}
+	return true;
+}
+
 bool StorageManager::HasWAL() const {
 	if (InMemory() || read_only || !load_complete) {
 		return false;
@@ -202,27 +254,35 @@ bool StorageManager::HasWAL() const {
 	return true;
 }
 
-bool StorageManager::WALStartCheckpoint(MetaBlockPointer meta_block, CheckpointOptions &options) {
-	unique_ptr<lock_guard<mutex>> guard;
+bool StorageManager::WALStartCheckpoint(MetaBlockPointer meta_block, CheckpointOptions &options,
+                                        ActiveCheckpointWrapper &active_checkpoint) {
+	unique_lock<mutex> guard;
+	// Lock ordering: WAL lock -> transaction lock (in GetCheckpointTransaction)
 	if (!options.wal_lock) {
 		// not holding the WAL lock yet - grab it
 		guard = GetWALLock();
 	}
-	// while holding the WAL lock - get the last committed transaction from the transaction manager
-	// this is the commit we will be checkpointing on - everything in this commit will be written to the file
-	// any new commits made will be written to the next wal
-	auto &transaction_manager = db.GetTransactionManager().Cast<DuckTransactionManager>();
-	options.transaction_id = transaction_manager.GetNewCheckpointId();
+	if (ValidChecker::IsInvalidated(db.GetDatabase())) {
+		// a commit that failed while we waited for the commit lock invalidated the database
+		throw IOException("%s", ValidChecker::InvalidatedMessage(db.GetDatabase()));
+	}
+	if (active_checkpoint.HasCheckpointContext()) {
+		// While holding the WAL lock, if we have a context then start a checkpoint transaction.
+		// The start time of this transaction defines the visibility for checkpointing, any new commits are written
+		// to the next WAL.
+		active_checkpoint.GetCheckpointTransaction(options);
+	} else {
+		auto &transaction_manager = db.GetTransactionManager().Cast<DuckTransactionManager>();
+		options.checkpoint_id = transaction_manager.NextCheckpointId();
+		options.visibility_bound = VisibilityBound::Through(transaction_manager.GetLastCommit());
+	}
 
-	DUCKDB_LOG(db.GetDatabase(), TransactionLogType, db, "Start Checkpoint", options.transaction_id);
+	D_ASSERT(options.checkpoint_id.IsValid());
+	DUCKDB_LOG(db.GetDatabase(), TransactionLogType, db, "Start Checkpoint", options.checkpoint_id.GetIndex());
 	if (!wal) {
 		return false;
 	}
 	// start the checkpoint process around the WAL
-	if (GetWALSize() == 0) {
-		// no WAL - we don't need to do anything here
-		return false;
-	}
 	// verify the main WAL is the active WAL currently
 	if (wal->GetPath() != wal_path) {
 		throw InternalException("Current WAL path \"%s\" does not match base WAL path \"%s\" in WALStartCheckpoint",
@@ -250,7 +310,7 @@ bool StorageManager::WALStartCheckpoint(MetaBlockPointer meta_block, CheckpointO
 	return true;
 }
 
-void StorageManager::WALFinishCheckpoint(lock_guard<mutex> &) {
+void StorageManager::WALFinishCheckpoint(unique_lock<mutex> &) {
 	D_ASSERT(wal.get());
 
 	// "wal" points to the checkpoint WAL
@@ -281,8 +341,8 @@ void StorageManager::WALFinishCheckpoint(lock_guard<mutex> &) {
 	DUCKDB_LOG(db.GetDatabase(), TransactionLogType, db, "Finish Checkpoint");
 }
 
-unique_ptr<lock_guard<mutex>> StorageManager::GetWALLock() {
-	return make_uniq<lock_guard<mutex>>(wal_lock);
+unique_lock<mutex> StorageManager::GetWALLock() {
+	return unique_lock<mutex>(wal_lock);
 }
 
 string StorageManager::GetWALPath(const string &suffix) {
@@ -361,7 +421,7 @@ void SingleFileStorageManager::LoadDatabase(QueryContext context) {
 		                                                DEFAULT_BLOCK_HEADER_STORAGE_SIZE);
 		table_io_manager = make_uniq<SingleFileTableIOManager>(*block_manager, DEFAULT_ROW_GROUP_SIZE);
 		// in-memory databases can always use the latest storage version
-		storage_version = GetSerializationVersion("latest");
+		storage_version = GetLatestStorageVersion();
 		load_complete = true;
 		return;
 	}
@@ -374,7 +434,16 @@ void SingleFileStorageManager::LoadDatabase(QueryContext context) {
 
 	StorageManagerOptions options;
 	options.read_only = read_only;
-	options.use_direct_io = config.options.use_direct_io;
+	// MMAP + encryption would corrupt the file (in-place decryption); demote to BUFFERED_IO.
+	auto resolved_io_mode = storage_options.io_mode ? *storage_options.io_mode : FileIOMode::BUFFERED_IO;
+	if (storage_options.encryption && resolved_io_mode == FileIOMode::MMAP) {
+		DUCKDB_LOG_WARNING(db.GetDatabase(),
+		                   "MMAP IO_MODE is incompatible with encryption; falling back to BUFFERED_IO for \"%s\"",
+		                   path);
+		resolved_io_mode = FileIOMode::BUFFERED_IO;
+	}
+	options.io_mode = resolved_io_mode;
+	options.mmap_reserve_size = storage_options.mmap_reserve_size;
 	options.debug_initialize = config.options.debug_initialize;
 	options.storage_version = storage_options.storage_version;
 
@@ -430,9 +499,15 @@ void SingleFileStorageManager::LoadDatabase(QueryContext context) {
 			// No encryption; use the default option.
 			options.block_header_size = config.options.default_block_header_size;
 		}
-		if (!options.storage_version.IsValid()) {
+
+		if (options.storage_version == StorageVersion::INVALID) {
 			// when creating a new database we default to the serialization version specified in the config
-			options.storage_version = config.options.serialization_compatibility.serialization_version;
+			options.storage_version = config.options.storage_compatibility.storage_version;
+			if (storage_options.encryption &&
+			    StorageManager::IsPriorToVersion(StorageVersion::V1_5_0, options.storage_version)) {
+				// the default encryption format needs at least v1.5.0
+				options.storage_version = StorageVersion::V1_5_0;
+			}
 		}
 
 		// Initialize the block manager before creating a new database.
@@ -460,6 +535,9 @@ void SingleFileStorageManager::LoadDatabase(QueryContext context) {
 			// No explicit option provided: use the default option.
 			options.block_header_size = config.options.default_block_header_size;
 		}
+
+		// Carry the prefetched header into the block manager options so the initial header reads hit memory.
+		options.prefetched = std::move(prefetched_file);
 
 		// Initialize the block manager while loading the database file.
 		// We'll construct the SingleFileBlockManager with the default block allocation size,
@@ -489,13 +567,13 @@ void SingleFileStorageManager::LoadDatabase(QueryContext context) {
 			}
 		}
 
-		unique_ptr<ActiveTimer> timer = nullptr;
+		unique_ptr<MetricsTimer> timer = nullptr;
 
 		// Start timing the storage load step.
 		auto client_context = context.GetClientContext();
 		if (client_context) {
 			auto profiler = client_context->client_data->profiler;
-			timer = make_uniq<ActiveTimer>(profiler->StartTimer(MetricType::ATTACH_LOAD_STORAGE_LATENCY));
+			timer = make_uniq<MetricsTimer>(profiler->StartTimer<MetricStorageAttachLoadStorageLatency>());
 		}
 
 		// Load the checkpoint from storage.
@@ -510,7 +588,7 @@ void SingleFileStorageManager::LoadDatabase(QueryContext context) {
 		// Start timing the WAL replay step.
 		if (client_context) {
 			auto profiler = client_context->client_data->profiler;
-			timer = make_uniq<ActiveTimer>(profiler->StartTimer(MetricType::ATTACH_REPLAY_WAL_LATENCY));
+			timer = make_uniq<MetricsTimer>(profiler->StartTimer<MetricStorageAttachReplayWALLatency>());
 		}
 
 		// Replay the WAL.
@@ -520,7 +598,8 @@ void SingleFileStorageManager::LoadDatabase(QueryContext context) {
 		// Timer will go out of scope here, if set.
 	}
 
-	if (row_group_size > 122880ULL && GetStorageVersion() < 4) {
+	//
+	if (row_group_size > 122880ULL && IsPriorToVersion(StorageVersion::V1_2_0, GetStorageVersion())) {
 		throw InvalidInputException("Unsupported row group size %llu - row group sizes >= 122_880 are only supported "
 		                            "with STORAGE_VERSION '1.2.0' or above.\nExplicitly specify a newer storage "
 		                            "version when creating the database to enable larger row groups",
@@ -560,6 +639,7 @@ public:
 	bool HasRowGroupData() override;
 
 private:
+	StorageManager &storage;
 	idx_t initial_wal_size = 0;
 	idx_t initial_written = 0;
 	WriteAheadLog &wal;
@@ -568,7 +648,7 @@ private:
 };
 
 SingleFileStorageCommitState::SingleFileStorageCommitState(StorageManager &storage, WriteAheadLog &wal)
-    : wal(wal), state(WALCommitState::IN_PROGRESS) {
+    : storage(storage), wal(wal), state(WALCommitState::IN_PROGRESS) {
 	auto initial_size = storage.GetWALSize();
 	initial_written = wal.GetTotalWritten();
 	initial_wal_size = initial_size;
@@ -600,6 +680,16 @@ void SingleFileStorageCommitState::RevertCommit() {
 		// remove any entries written into the WAL by truncating it
 		wal.Truncate(initial_wal_size);
 	}
+	auto &block_manager = storage.GetBlockManager();
+	for (auto &entry : optimistically_written_data) {
+		for (auto &rg_entry : entry.second) {
+			if (rg_entry.second.row_group_data) {
+				for (auto &block_id : rg_entry.second.row_group_data->GetBlockIds()) {
+					block_manager.MarkBlockAsModified(block_id);
+				}
+			}
+		}
+	}
 	state = WALCommitState::TRUNCATED;
 }
 
@@ -607,10 +697,23 @@ void SingleFileStorageCommitState::FlushCommit() {
 	if (state != WALCommitState::IN_PROGRESS) {
 		return;
 	}
+
 	// Move the blocks in this COMMIT into the WAL and mark them as "in use".
-	// Start Anybase changes
+	auto abort_mode = Settings::Get<DebugCheckpointAbortSetting>(storage.GetDatabase());
+	if (wal.Initialized() && abort_mode == CheckpointAbort::DEBUG_ABORT_BEFORE_WAL_FLUSH) {
+		auto &writer = wal.Initialize();
+		writer.Sync();
+		storage.SetWALSize(writer.GetFileSize());
+		ValidChecker::Invalidate(storage.GetDatabase(), "Simulated crash before WAL_FLUSH write");
+		ValidChecker::Invalidate(storage.GetAttached(), "Simulated crash before WAL_FLUSH write");
+		// Prevent `RevertCommit` from truncating the WAL so the torn records are kept for crash recovery
+		state = WALCommitState::FLUSHED;
+		throw FatalException("Simulated crash before WAL_FLUSH write");
+	}
+
+	//begin Anybase changes
 	wal.Flush(&commit_hlc);
-	// End Anybase changes
+	//end Anybase changes
 	state = WALCommitState::FLUSHED;
 }
 
@@ -666,6 +769,115 @@ unique_ptr<CheckpointWriter> SingleFileStorageManager::CreateCheckpointWriter(Qu
 	return make_uniq<SingleFileCheckpointWriter>(context, db, *block_manager, options);
 }
 
+static vector<reference<DuckTableEntry>> GetCommittedTables(AttachedDatabase &db) {
+	vector<reference<DuckTableEntry>> tables;
+	auto &catalog = Catalog::GetCatalog(db).Cast<DuckCatalog>();
+	catalog.ScanSchemas([&](SchemaCatalogEntry &schema) {
+		schema.Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+			if (!entry.internal && entry.type == CatalogType::TABLE_ENTRY) {
+				tables.push_back(entry.Cast<DuckTableEntry>());
+			}
+		});
+	});
+	return tables;
+}
+
+static vector<reference<DuckTableEntry>> GetTablesWithUnboundIndexes(AttachedDatabase &db) {
+	// Don't take index locks inside the catalog scan: concurrent binds take them in the opposite order.
+	vector<reference<DuckTableEntry>> result;
+	for (auto &table : GetCommittedTables(db)) {
+		if (table.get().GetStorage().GetDataTableInfo()->GetIndexes().HasUnbound()) {
+			result.push_back(table);
+		}
+	}
+	return result;
+}
+
+static ErrorData TryBindIndexes(DataTableInfo &info, ClientContext &context) {
+	try {
+		info.BindIndexes(context);
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		if (Exception::InvalidatesDatabase(error.Type()) || error.Type() == ExceptionType::INTERNAL) {
+			throw;
+		}
+		return error;
+	}
+	return ErrorData();
+}
+
+static bool HasBufferedReplays(const vector<reference<DuckTableEntry>> &tables) {
+	for (auto &table : tables) {
+		if (table.get().GetStorage().GetDataTableInfo()->GetIndexes().HasBufferedReplays()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+bool SingleFileStorageManager::BindIndexesForCheckpoint(bool has_client_context, bool explicit_checkpoint) {
+	// Explicit checkpoints also bind indexes without buffered replays, so that their tables can be vacuumed.
+	if (!buffered_index_replays && !explicit_checkpoint) {
+		return true;
+	}
+	auto tables = GetTablesWithUnboundIndexes(db);
+	if (tables.empty()) {
+		buffered_index_replays = false;
+		return true;
+	}
+
+	// Shutdown and DETACH do not bind.
+	if (!has_client_context) {
+		buffered_index_replays = HasBufferedReplays(tables);
+		return !buffered_index_replays;
+	}
+
+	auto checkpoint_sleep_ms = Settings::Get<DebugCheckpointSleepMsSetting>(db.GetDatabase());
+	if (checkpoint_sleep_ms > 0) {
+		ThreadUtil::SleepMs(checkpoint_sleep_ms);
+	}
+
+	// Read-only: a concurrent FORCE CHECKPOINT holds start_transaction_lock while waiting for this checkpoint.
+	Connection bind_connection(Connection::CreateInternal(db.GetDatabase()));
+	auto &bind_context = *bind_connection.context;
+	auto &transaction = bind_context.transaction;
+	transaction.BeginTransaction();
+	transaction.SetReadOnly();
+
+	// Indexes with buffered replays must be bound, otherwise the checkpoint would lose these operations.
+	ErrorData failure;
+	string failed_table;
+	for (auto &table : tables) {
+		auto &info = *table.get().GetStorage().GetDataTableInfo();
+		if (!explicit_checkpoint && !info.GetIndexes().HasBufferedReplays()) {
+			continue;
+		}
+		auto error = TryBindIndexes(info, bind_context);
+		// A failed bind only matters if it leaves buffered replays behind.
+		if (error.HasError() && info.GetIndexes().HasBufferedReplays()) {
+			failure = std::move(error);
+			failed_table = info.GetTableName().GetIdentifierName();
+			break;
+		}
+	}
+	// End the bind transaction before the checkpoint transaction starts.
+	transaction.Rollback(nullptr);
+
+	if (failure.HasError()) {
+		auto message = StringUtil::Format("an index on table \"%s\" has buffered operations and cannot be bound: %s",
+		                                  failed_table, failure.RawMessage());
+		if (explicit_checkpoint) {
+			throw Exception(failure.Type(), "Cannot CHECKPOINT: " + message);
+		}
+		// FIXME: every commit that triggers an automatic checkpoint retries the bind until it succeeds
+		DUCKDB_LOG_WARNING(db.GetDatabase(), "Skipped the checkpoint of database %s and kept its write-ahead log: %s",
+		                   db.GetName(), message);
+		return false;
+	}
+	buffered_index_replays = false;
+	return true;
+}
+
 void SingleFileStorageManager::CreateCheckpoint(QueryContext context, CheckpointOptions options) {
 	if (read_only || !load_complete) {
 		return;
@@ -691,13 +903,23 @@ void SingleFileStorageManager::CreateCheckpoint(QueryContext context, Checkpoint
 	auto &config = DBConfig::Get(db);
 	// We only need to checkpoint if there is anything in the WAL.
 	auto wal_size = GetWALSize();
-	if (wal_size > 0 || config.options.force_checkpoint || options.action == CheckpointAction::ALWAYS_CHECKPOINT) {
+	auto should_checkpoint =
+	    wal_size > 0 || config.options.force_checkpoint || options.action == CheckpointAction::ALWAYS_CHECKPOINT;
+	// An explicit checkpoint runs in the caller's transaction, a checkpoint on commit after it ended.
+	auto caller_context = context.GetClientContext();
+	auto explicit_checkpoint = caller_context && caller_context->transaction.HasActiveTransaction();
+	// Bind before the checkpoint starts: a failure after that invalidates the database.
+	if (should_checkpoint && !BindIndexesForCheckpoint(caller_context != nullptr, explicit_checkpoint)) {
+		should_checkpoint = false;
+	}
+
+	if (should_checkpoint) {
 		try {
 			// Start timing the checkpoint.
 			auto client_context = context.GetClientContext();
-			ActiveTimer timer;
+			MetricsTimer timer;
 			if (client_context) {
-				timer = client_context->client_data->profiler->StartTimer(MetricType::CHECKPOINT_LATENCY);
+				timer = client_context->client_data->profiler->StartTimer<MetricStorageCheckpointLatency>();
 			}
 
 			// Write the checkpoint.
@@ -713,7 +935,7 @@ void SingleFileStorageManager::CreateCheckpoint(QueryContext context, Checkpoint
 			}
 			// A non-initial database can be detached and reattached, so scope invalidation to this db.
 			db.Invalidate(error.RawMessage());
-			throw IOException("Checkpoint failed for database \"%s\". The database has been invalidated. Original "
+			throw IOException("Checkpoint failed for database %s. The database has been invalidated. Original "
 			                  "error: %s",
 			                  db.GetName(), error.RawMessage());
 		}
@@ -728,26 +950,8 @@ void SingleFileStorageManager::Destroy() {
 	if (!load_complete) {
 		return;
 	}
-	vector<reference<SchemaCatalogEntry>> schemas;
-	// we scan the set of committed schemas
-	auto &catalog = Catalog::GetCatalog(db).Cast<DuckCatalog>();
-	catalog.ScanSchemas([&](SchemaCatalogEntry &entry) { schemas.push_back(entry); });
-
-	vector<reference<DuckTableEntry>> tables;
-	for (auto &schema : schemas) {
-		schema.get().Scan(CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
-			if (entry.internal) {
-				return;
-			}
-			if (entry.type == CatalogType::TABLE_ENTRY) {
-				tables.push_back(entry.Cast<DuckTableEntry>());
-			}
-		});
-	}
-
-	for (auto &table : tables) {
-		auto &data_table = table.get().GetStorage();
-		data_table.Destroy();
+	for (auto &table : GetCommittedTables(db)) {
+		table.get().GetStorage().Destroy();
 	}
 }
 

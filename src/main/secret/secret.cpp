@@ -7,6 +7,7 @@
 #include "duckdb/main/secret/secret_manager.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/main/client_context.hpp"
 
 namespace duckdb {
 
@@ -23,9 +24,19 @@ int64_t BaseSecret::MatchScore(const string &path) const {
 			longest_match = 0;
 			continue;
 		}
-		if (StringUtil::StartsWith(path, prefix)) {
-			longest_match = MaxValue<int64_t>(NumericCast<int64_t>(prefix.length()), longest_match);
+		if (!StringUtil::StartsWith(path, prefix)) {
+			continue;
 		}
+		// Authority-only URI scopes have an implicit trailing slash.
+		auto authority = StringUtil::GetURIAuthority(prefix);
+		bool authority_only = !authority.empty() && prefix.size() == prefix.find("://") + 3 + authority.size();
+		if (authority_only) {
+			bool at_authority_boundary = path.size() == prefix.size() || path[prefix.size()] == '/';
+			if (!at_authority_boundary) {
+				continue;
+			}
+		}
+		longest_match = MaxValue<int64_t>(NumericCast<int64_t>(prefix.length()), longest_match);
 	}
 	return longest_match;
 }
@@ -60,9 +71,11 @@ string KeyValueSecret::ToString(SecretDisplayType mode) const {
 	result = result.substr(0, result.size() - 1);
 	result += ";";
 	for (auto it = secret_map.begin(); it != secret_map.end(); it++) {
-		result.append(it->first);
+		result.append(it->first.GetIdentifierName());
 		result.append("=");
-		if (mode == SecretDisplayType::REDACTED && redact_keys.find(it->first) != redact_keys.end()) {
+		// Refresh metadata can contain credentials even when the stored redaction list omits it.
+		if (mode == SecretDisplayType::REDACTED &&
+		    (it->first == "refresh_info" || redact_keys.find(it->first) != redact_keys.end())) {
 			result.append("redacted");
 		} else {
 			result.append(it->second.ToString());
@@ -82,8 +95,8 @@ void KeyValueSecret::Serialize(Serializer &serializer) const {
 	vector<Value> map_values;
 	for (auto it = secret_map.begin(); it != secret_map.end(); it++) {
 		child_list_t<Value> map_struct;
-		map_struct.push_back(make_pair("key", Value(it->first)));
-		map_struct.push_back(make_pair("value", Value(it->second)));
+		map_struct.emplace_back(make_pair("key", Value(it->first)));
+		map_struct.emplace_back(make_pair("value", Value(it->second)));
 		map_values.push_back(Value::STRUCT(map_struct));
 	}
 
@@ -100,11 +113,46 @@ void KeyValueSecret::Serialize(Serializer &serializer) const {
 	serializer.WriteProperty(202, "redact_keys", list);
 }
 
-Value KeyValueSecret::TryGetValue(const string &key, bool error_on_missing) const {
+void KeyValueSecret::ReadSecretMap(Deserializer &deserializer, identifier_tree_t<Value> &result) {
+	deserializer.ReadObject(201, "secret_map", [&](Deserializer &map) {
+		auto stored_type = map.ReadProperty<LogicalType>(100, "type");
+		// Before DuckDB 1.1.3, secrets declared VARCHAR values even when storing other types.
+		if (stored_type.id() != LogicalTypeId::MAP || !stored_type.HasParameters() ||
+		    MapType::KeyType(stored_type) != LogicalType::VARCHAR) {
+			throw SerializationException("Secret map must be a MAP with VARCHAR keys");
+		}
+		if (map.ReadProperty<bool>(101, "is_null")) {
+			throw SerializationException("Secret map cannot be NULL");
+		}
+
+		map.Set<const LogicalType &>(ListType::GetChildType(stored_type));
+		map.ReadObject(102, "value", [&](Deserializer &obj) {
+			obj.ReadList(100, "children", [&](Deserializer::List &list, idx_t i) {
+				// Before DuckDB 1.2.0, entries carried their actual value types, even when the map declared VARCHAR.
+				// Deserialize them separately so their payloads still undergo normal Value validation.
+				auto entry = list.ReadElement<Value>();
+				if (entry.IsNull() || entry.type().id() != LogicalTypeId::STRUCT) {
+					throw SerializationException("Secret map entry must be a non-NULL struct");
+				}
+				const auto &children = StructValue::GetChildren(entry);
+				if (children.size() != 2) {
+					throw SerializationException("Secret map entry must have two fields");
+				}
+				if (children[0].IsNull() || children[0].type() != LogicalType::VARCHAR) {
+					throw SerializationException("Secret map key must be a non-NULL VARCHAR");
+				}
+				result[Identifier(StringValue::Get(children[0]))] = children[1];
+			});
+		});
+		map.Unset<LogicalType>();
+	});
+}
+
+Value KeyValueSecret::TryGetValue(const Identifier &key, bool error_on_missing) const {
 	auto lookup = secret_map.find(key);
 	if (lookup == secret_map.end()) {
 		if (error_on_missing) {
-			throw InternalException("Failed to fetch key '%s' from secret '%s' of type '%s'", key, name, type);
+			throw InternalException("Failed to fetch key %s from secret %s of type %s", key, name, type);
 		}
 		return Value();
 	}
@@ -158,7 +206,7 @@ void KeyValueSecretReader::Initialize(const char **secret_types, idx_t secret_ty
 	}
 
 	if (secret_match.HasMatch()) {
-		secret = dynamic_cast<const KeyValueSecret &>(secret_match.GetSecret());
+		secret = secret_match.GetSecret().Cast<KeyValueSecret>();
 		secret_entry = std::move(secret_match.secret_entry);
 	}
 }
@@ -174,7 +222,36 @@ KeyValueSecretReader::KeyValueSecretReader(FileOpener &opener_p, optional_ptr<Fi
 	context = opener_p.TryGetClientContext();
 
 	if (info) {
-		path = info->file_path;
+		path = info->file.path;
+	}
+	string secret_name;
+	if (info && info->file.extended_info && info->file.extended_info->TryGetSecretName(secret_name)) {
+		// the file names the secret to open it with: look up none by path
+		if (!db) {
+			throw InvalidConfigurationException("Secret '%s' named by '%s' cannot be looked up without a database",
+			                                    secret_name, path);
+		}
+		auto transaction = context ? CatalogTransaction::GetSystemCatalogTransaction(*context)
+		                           : CatalogTransaction::GetSystemTransaction(*db);
+		secret_entry = db->GetSecretManager().GetSecretByName(transaction, secret_name);
+		if (!secret_entry) {
+			throw InvalidConfigurationException("Secret '%s' named by '%s' not found", secret_name, path);
+		}
+		auto &named_secret = *secret_entry->secret;
+		if (named_secret.MatchScore(path) == NumericLimits<int64_t>::Minimum()) {
+			throw InvalidConfigurationException(
+			    "Secret '%s' named by '%s' does not apply to it: the path is outside the secret's scope", secret_name,
+			    path);
+		}
+		auto &type = named_secret.GetType();
+		for (idx_t i = 0; i < secret_types_len; i++) {
+			if (StringUtil::CIEquals(type.GetIdentifierName(), secret_types[i])) {
+				secret = named_secret.Cast<KeyValueSecret>();
+				return;
+			}
+		}
+		throw InvalidConfigurationException("Secret '%s' named by '%s' is of type %s, which this read does not take",
+		                                    secret_name, path, type);
 	}
 
 	Initialize(secret_types, secret_types_len);
@@ -183,15 +260,15 @@ KeyValueSecretReader::KeyValueSecretReader(FileOpener &opener_p, optional_ptr<Fi
 KeyValueSecretReader::~KeyValueSecretReader() {
 }
 
-SettingLookupResult KeyValueSecretReader::TryGetSecretKey(const string &secret_key, Value &result) {
+SettingLookupResult KeyValueSecretReader::TryGetSecretKey(const Identifier &secret_key, Value &result) {
 	if (secret && secret->TryGetValue(secret_key, result)) {
 		return SettingLookupResult(SettingScope::SECRET);
 	}
 	return SettingLookupResult();
 }
 
-SettingLookupResult KeyValueSecretReader::TryGetSecretKeyOrSetting(const string &secret_key, const string &setting_name,
-                                                                   Value &result) {
+SettingLookupResult KeyValueSecretReader::TryGetSecretKeyOrSetting(const Identifier &secret_key,
+                                                                   const Identifier &setting_name, Value &result) {
 	if (secret && secret->TryGetValue(secret_key, result)) {
 		return SettingLookupResult(SettingScope::SECRET);
 	}
@@ -207,7 +284,7 @@ SettingLookupResult KeyValueSecretReader::TryGetSecretKeyOrSetting(const string 
 	return SettingLookupResult();
 }
 
-Value KeyValueSecretReader::GetSecretKey(const string &secret_key) {
+Value KeyValueSecretReader::GetSecretKey(const Identifier &secret_key) {
 	Value result;
 	if (TryGetSecretKey(secret_key, result)) {
 		return result;
@@ -215,7 +292,7 @@ Value KeyValueSecretReader::GetSecretKey(const string &secret_key) {
 	ThrowNotFoundError(secret_key);
 }
 
-Value KeyValueSecretReader::GetSecretKeyOrSetting(const string &secret_key, const string &setting_name) {
+Value KeyValueSecretReader::GetSecretKeyOrSetting(const Identifier &secret_key, const Identifier &setting_name) {
 	Value result;
 	if (TryGetSecretKeyOrSetting(secret_key, setting_name, result)) {
 		return result;
@@ -223,8 +300,8 @@ Value KeyValueSecretReader::GetSecretKeyOrSetting(const string &secret_key, cons
 	ThrowNotFoundError(secret_key, setting_name);
 }
 
-void KeyValueSecretReader::ThrowNotFoundError(const string &secret_key) {
-	string base_message = "Failed to fetch required secret key '%s' from secret";
+void KeyValueSecretReader::ThrowNotFoundError(const Identifier &secret_key) {
+	string base_message = "Failed to fetch required secret key %s from secret";
 
 	if (!secret) {
 		string secret_scope = path;
@@ -233,11 +310,11 @@ void KeyValueSecretReader::ThrowNotFoundError(const string &secret_key) {
 		                                    secret_scope_hint_message);
 	}
 
-	throw InvalidConfigurationException(base_message + " '%s'.", secret_key, secret->GetName());
+	throw InvalidConfigurationException(base_message + " %s.", secret_key, secret->GetName());
 }
 
-void KeyValueSecretReader::ThrowNotFoundError(const string &secret_key, const string &setting_name) {
-	string base_message = "Failed to fetch a parameter from either the secret key '%s' or the setting '%s'";
+void KeyValueSecretReader::ThrowNotFoundError(const Identifier &secret_key, const Identifier &setting_name) {
+	string base_message = "Failed to fetch a parameter from either the secret key %s or the setting %s";
 
 	if (!secret) {
 		string secret_scope = path;
@@ -247,19 +324,19 @@ void KeyValueSecretReader::ThrowNotFoundError(const string &secret_key, const st
 	}
 
 	throw InvalidConfigurationException(base_message +
-	                                        ": secret '%s' did not contain the key, also the setting was not found.",
+	                                        ": secret %s did not contain the key, also the setting was not found.",
 	                                    secret_key, setting_name, secret->GetName());
 }
 
-bool CreateSecretFunctionSet::ProviderExists(const string &provider_name) {
-	return functions.find(provider_name) != functions.end();
+bool CreateSecretFunctionSet::ProviderExists(const Identifier &provider_name) {
+	return functions.find(Identifier(provider_name)) != functions.end();
 }
 
 void CreateSecretFunctionSet::AddFunction(CreateSecretFunction &function, OnCreateConflict on_conflict) {
 	if (ProviderExists(function.provider)) {
 		if (on_conflict == OnCreateConflict::ERROR_ON_CONFLICT) {
 			throw InternalException(
-			    "Attempted to override a Create Secret Function with OnCreateConflict::ERROR_ON_CONFLICT for: '%s'",
+			    "Attempted to override a Create Secret Function with OnCreateConflict::ERROR_ON_CONFLICT for: %s",
 			    function.provider);
 		} else if (on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 			functions[function.provider] = function;
@@ -272,7 +349,7 @@ void CreateSecretFunctionSet::AddFunction(CreateSecretFunction &function, OnCrea
 }
 
 CreateSecretFunction &CreateSecretFunctionSet::GetFunction(const string &provider) {
-	const auto &lookup = functions.find(provider);
+	const auto &lookup = functions.find(Identifier(provider));
 
 	if (lookup == functions.end()) {
 		throw InternalException("Could not find Create Secret Function with provider %s");

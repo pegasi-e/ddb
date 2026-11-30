@@ -1,3 +1,4 @@
+//begin Anybase changes
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/capi/capi_internal.hpp"
 #include "duckdb/transaction/timestamp_manager.hpp"
@@ -12,16 +13,16 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
 
-using duckdb::ArrowConverter;
-using duckdb::ArrowAppender;
-using duckdb::ArrowResultWrapper;
-using duckdb::Connection;
-using duckdb::DataChunk;
-using duckdb::LogicalType;
-using duckdb::ErrorData;
-using duckdb::ArrowTableFunction;
 using duckdb::Appender;
 using duckdb::AppenderWrapper;
+using duckdb::ArrowAppender;
+using duckdb::ArrowConverter;
+using duckdb::ArrowResultWrapper;
+using duckdb::ArrowTableFunction;
+using duckdb::Connection;
+using duckdb::DataChunk;
+using duckdb::ErrorData;
+using duckdb::LogicalType;
 
 uint64_t duckdb_get_hlc_timestamp() {
 	return duckdb::TimestampManager::GetHLCTimestamp();
@@ -44,7 +45,7 @@ duckdb_state duckdb_create_arrow_appender(duckdb_result *result, duckdb_arrow_ap
 	if (result_data.result_set_type == duckdb::CAPIResultSetType::CAPI_RESULT_TYPE_DEPRECATED) {
 		return DuckDBError;
 	}
-	if (result_data.result->type != duckdb::QueryResultType::MATERIALIZED_RESULT) {
+	if (result_data.IsStreaming()) {
 		// This API is only supported for materialized query results
 		return DuckDBError;
 	}
@@ -52,11 +53,12 @@ duckdb_state duckdb_create_arrow_appender(duckdb_result *result, duckdb_arrow_ap
 	auto options = result_data.result->client_properties;
 	options.uuid_as_binary_array = true;
 	std::unordered_map<idx_t, const duckdb::shared_ptr<duckdb::ArrowTypeExtensionData>> extension_type_cast;
-	auto &materialized = reinterpret_cast<duckdb::MaterializedQueryResult &>(*result_data.result);
+	auto &materialized = result_data.Retained();
 	auto &collection = materialized.Collection();
 	auto chunk_count = collection.ChunkCount();
 
-	auto appender = new ArrowAppender(collection.Types(), chunk_count * STANDARD_VECTOR_SIZE, options, extension_type_cast);
+	auto appender =
+	    new ArrowAppender(collection.Types(), chunk_count * STANDARD_VECTOR_SIZE, options, extension_type_cast);
 	*out_arrow_appender = reinterpret_cast<duckdb_arrow_appender>(appender);
 
 	return DuckDBSuccess;
@@ -112,12 +114,12 @@ duckdb_state duckdb_result_to_arrow(duckdb_result *result, duckdb_arrow_array *o
 	if (result_data.result_set_type == duckdb::CAPIResultSetType::CAPI_RESULT_TYPE_DEPRECATED) {
 		return DuckDBError;
 	}
-	if (result_data.result->type != duckdb::QueryResultType::MATERIALIZED_RESULT) {
+	if (result_data.IsStreaming()) {
 		// This API is only supported for materialized query results
 		return DuckDBError;
 	}
 	result_data.result_set_type = duckdb::CAPIResultSetType::CAPI_RESULT_TYPE_MATERIALIZED;
-	auto &materialized = reinterpret_cast<duckdb::MaterializedQueryResult &>(*result_data.result);
+	auto &materialized = result_data.Retained();
 	auto options = materialized.client_properties;
 	// We have to clone this because ToArrowArray moves the options causing the original to be zeroed out
 	auto properties = duckdb::ClientProperties(options);
@@ -127,7 +129,7 @@ duckdb_state duckdb_result_to_arrow(duckdb_result *result, duckdb_arrow_array *o
 	// The Arrow appender std::moves the type vector, so we need to make a copy
 	duckdb::vector<LogicalType> types;
 	for (idx_t i = 0; i < materialized.ColumnCount(); i++) {
-		types.push_back(materialized.types[i]);
+		types.push_back(materialized.GetTypes()[i]);
 	}
 
 	ArrowAppender appender(types, materialized.RowCount(), properties, extension_type_cast);
@@ -158,7 +160,8 @@ duckdb_arrow_options duckdb_arrow_options_with_binary_uuid(duckdb_result *result
 	return reinterpret_cast<duckdb_arrow_options>(arrow_options_wrapper);
 }
 
-duckdb_state duckdb_result_chunk_arrow_array(duckdb_result *result, duckdb_data_chunk chunk, duckdb_arrow_array *out_array) {
+duckdb_state duckdb_result_chunk_arrow_array(duckdb_result *result, duckdb_data_chunk chunk,
+                                             duckdb_arrow_array *out_array) {
 	if (!chunk || !result || !out_array) {
 		return DuckDBError;
 	}
@@ -207,13 +210,13 @@ duckdb_state duckdb_result_get_chuck_as_arrow(duckdb_result *result, idx_t chunk
 	if (result_data.result_set_type == duckdb::CAPIResultSetType::CAPI_RESULT_TYPE_DEPRECATED) {
 		return DuckDBError;
 	}
-	if (result_data.result->type != duckdb::QueryResultType::MATERIALIZED_RESULT) {
+	if (result_data.IsStreaming()) {
 		// This API is only supported for materialized query results
 		return DuckDBError;
 	}
 
 	result_data.result_set_type = duckdb::CAPIResultSetType::CAPI_RESULT_TYPE_MATERIALIZED;
-	auto &materialized = reinterpret_cast<duckdb::MaterializedQueryResult &>(*result_data.result);
+	auto &materialized = result_data.Retained();
 	auto &collection = materialized.Collection();
 	auto options = materialized.client_properties;
 	auto properties = duckdb::ClientProperties(options);
@@ -240,8 +243,9 @@ duckdb_state duckdb_result_get_chuck_as_arrow(duckdb_result *result, idx_t chunk
 	return DuckDBSuccess;
 }
 
-duckdb_state duckdb_data_chunks_to_arrow_array(duckdb_result result, duckdb_data_chunk *chunks, idx_t number_of_chunks, duckdb_arrow_array *out_array) {
-	if (!chunks || number_of_chunks == 0 || !out_array)  {
+duckdb_state duckdb_data_chunks_to_arrow_array(duckdb_result result, duckdb_data_chunk *chunks, idx_t number_of_chunks,
+                                               duckdb_arrow_array *out_array) {
+	if (!chunks || number_of_chunks == 0 || !out_array) {
 		return DuckDBSuccess;
 	}
 
@@ -265,8 +269,10 @@ duckdb_state duckdb_data_chunks_to_arrow_array(duckdb_result result, duckdb_data
 	return DuckDBSuccess;
 }
 
-duckdb_state duckdb_data_chunk_column_to_arrow_array(duckdb_connection connection, duckdb_data_chunk *chunks, idx_t number_of_chunks, idx_t column_index, duckdb_arrow_array *out_array) {
-	if (!chunks || number_of_chunks == 0 || !out_array)  {
+duckdb_state duckdb_data_chunk_column_to_arrow_array(duckdb_connection connection, duckdb_data_chunk *chunks,
+                                                     idx_t number_of_chunks, idx_t column_index,
+                                                     duckdb_arrow_array *out_array) {
+	if (!chunks || number_of_chunks == 0 || !out_array) {
 		return DuckDBSuccess;
 	}
 
@@ -277,7 +283,7 @@ duckdb_state duckdb_data_chunk_column_to_arrow_array(duckdb_connection connectio
 	if (type == LogicalType::UUID) {
 		options.uuid_as_binary_array = true;
 	}
-	auto types = duckdb::vector<duckdb::LogicalType>{type};
+	auto types = duckdb::vector<duckdb::LogicalType> {type};
 	std::unordered_map<idx_t, const duckdb::shared_ptr<duckdb::ArrowTypeExtensionData>> extension_type_cast;
 	ArrowAppender appender(types, chunk_count * STANDARD_VECTOR_SIZE, options, extension_type_cast);
 	for (idx_t i = 0; i < chunk_count; i++) {
@@ -306,7 +312,8 @@ duckdb_data_chunk duckdb_create_data_chunk_copy(duckdb_data_chunk *chunk) {
 	return reinterpret_cast<duckdb_data_chunk>(new_chunk);
 }
 
-idx_t duckdb_get_table_version(const duckdb_connection connection, const char *schema, const char *table, char **error) {
+idx_t duckdb_get_table_version(const duckdb_connection connection, const char *schema, const char *table,
+                               char **error) {
 	auto *ddbConnection = reinterpret_cast<Connection *>(connection);
 
 	try {
@@ -325,7 +332,8 @@ idx_t duckdb_get_table_version(const duckdb_connection connection, const char *s
 	} // LCOV_EXCL_STOP
 }
 
-idx_t duckdb_get_column_version(const duckdb_connection connection, const char *schema, const char *table, const char *column, char **error) {
+idx_t duckdb_get_column_version(const duckdb_connection connection, const char *schema, const char *table,
+                                const char *column, char **error) {
 	auto *ddbConnection = reinterpret_cast<Connection *>(connection);
 
 	try {
@@ -345,8 +353,8 @@ idx_t duckdb_get_column_version(const duckdb_connection connection, const char *
 }
 
 duckdb_state duckdb_get_table_and_column_versions(duckdb_connection connection, const char *schema, const char *table,
-                                       const char *const *columns, idx_t column_count, idx_t *out_versions,
-                                       idx_t *out_table_version, char **error) {
+                                                  const char *const *columns, idx_t column_count, idx_t *out_versions,
+                                                  idx_t *out_table_version, char **error) {
 	if (error) {
 		*error = nullptr;
 	}
@@ -375,7 +383,8 @@ duckdb_state duckdb_get_table_and_column_versions(duckdb_connection connection, 
 	return DuckDBError;
 }
 
-duckdb_state duckdb_begin_transaction(const duckdb_connection connection, const int64_t micro_seconds, const uint64_t sequence, char **error) {
+duckdb_state duckdb_begin_transaction(const duckdb_connection connection, const int64_t micro_seconds,
+                                      const uint64_t sequence, char **error) {
 	const auto *ddbConnection = reinterpret_cast<Connection *>(connection);
 
 	try {
@@ -395,7 +404,8 @@ duckdb_state duckdb_begin_transaction(const duckdb_connection connection, const 
 	return DuckDBError;
 }
 
-idx_t duckdb_estimated_row_count(const duckdb_connection connection, const char *catalog, const char *schema, const char *table, char **error) {
+idx_t duckdb_estimated_row_count(const duckdb_connection connection, const char *catalog, const char *schema,
+                                 const char *table, char **error) {
 	auto *ddbConnection = reinterpret_cast<Connection *>(connection);
 
 	try {
@@ -420,10 +430,10 @@ void duckdb_set_cdc_callback(duckdb_database db, duckdb_change_data_capture_call
 	config.change_data_capture.function = function;
 }
 
-duckdb_error_data duckdb_append_arrow(duckdb_connection connection, duckdb_appender appender, struct ArrowArray *arrow_array, struct ArrowSchema *schema) {
+duckdb_error_data duckdb_append_arrow(duckdb_connection connection, duckdb_appender appender,
+                                      struct ArrowArray *arrow_array, struct ArrowSchema *schema) {
 	if (!connection || !schema || !arrow_array || !appender) {
-		return duckdb_create_error_data(DUCKDB_ERROR_INVALID_INPUT,
-										"Invalid argument(s) to duckdb_append_arrow");
+		return duckdb_create_error_data(DUCKDB_ERROR_INVALID_INPUT, "Invalid argument(s) to duckdb_append_arrow");
 	}
 
 	const auto ddbConnection = reinterpret_cast<Connection *>(connection);
@@ -509,9 +519,8 @@ duckdb_error_data duckdb_append_arrow(duckdb_connection connection, duckdb_appen
 	return nullptr;
 }
 
-// Start Anybase changes
 duckdb_state duckdb_commit_transaction(duckdb_connection connection, int64_t *out_timestamp, uint64_t *out_sequence,
-                                     bool *out_has_commit_hlc, char **out_error) {
+                                       bool *out_has_commit_hlc, char **out_error) {
 	if (out_timestamp) {
 		*out_timestamp = 0;
 	}
@@ -531,8 +540,8 @@ duckdb_state duckdb_commit_transaction(duckdb_connection connection, int64_t *ou
 		return DuckDBError;
 	}
 	try {
-		reinterpret_cast<Connection *>(connection)->context->CommitWithHLC(*out_timestamp, *out_sequence,
-		                                                                *out_has_commit_hlc);
+		reinterpret_cast<Connection *>(connection)
+		    ->context->CommitWithHLC(*out_timestamp, *out_sequence, *out_has_commit_hlc);
 		return DuckDBSuccess;
 	} catch (std::exception &ex) {
 		if (out_error) {
@@ -543,7 +552,8 @@ duckdb_state duckdb_commit_transaction(duckdb_connection connection, int64_t *ou
 	}
 }
 
-duckdb_state duckdb_set_commit_hlc(duckdb_connection connection, int64_t timestamp, uint64_t sequence, char **out_error) {
+duckdb_state duckdb_set_commit_hlc(duckdb_connection connection, int64_t timestamp, uint64_t sequence,
+                                   char **out_error) {
 	if (out_error) {
 		*out_error = nullptr;
 	}
@@ -564,7 +574,6 @@ duckdb_state duckdb_set_commit_hlc(duckdb_connection connection, int64_t timesta
 		return DuckDBError;
 	}
 }
-// End Anybase changes
 
 duckdb_state duckdb_get_commit_hlc(duckdb_connection connection, int64_t *out_timestamp, uint64_t *out_sequence) {
 	if (!connection || !out_timestamp || !out_sequence) {
@@ -588,3 +597,4 @@ duckdb_state duckdb_get_commit_hlc(duckdb_connection connection, int64_t *out_ti
 		return DuckDBError;
 	}
 }
+//end Anybase changes

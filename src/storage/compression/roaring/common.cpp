@@ -9,7 +9,6 @@
 #include "duckdb/storage/table/column_segment.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/storage/segment/uncompressed.hpp"
-#include "duckdb/common/fast_mem.hpp"
 #include "duckdb/common/bitpacking.hpp"
 
 /*
@@ -86,14 +85,14 @@ void SetInvalidRange(ValidityMask &result, idx_t start, idx_t end) {
 	}
 	D_ASSERT(result.Capacity() >= end);
 	result.EnsureWritable();
-	auto result_data = (validity_t *)result.GetData();
+	auto result_data = unsafe_array_ptr<validity_t>(result.GetData(), ValidityMask::EntryCount(result.Capacity()));
 
 #ifdef DEBUG
 	ValidityMask copy_for_verification(result.Capacity());
 	copy_for_verification.EnsureWritable();
-	for (idx_t i = 0;
-	     i < AlignValue<idx_t, ValidityMask::BITS_PER_VALUE>(result.Capacity()) / ValidityMask::BITS_PER_VALUE; i++) {
-		copy_for_verification.GetData()[i] = result.GetData()[i];
+	auto copy_data = unsafe_array_ptr<validity_t>(copy_for_verification.GetData(), result_data.size());
+	for (idx_t i = 0; i < result_data.size(); i++) {
+		copy_data[i] = result_data[i];
 	}
 #endif
 	idx_t index = start;
@@ -168,18 +167,19 @@ void SetInvalidRange(ValidityMask &result, idx_t start, idx_t end) {
 unique_ptr<AnalyzeState> RoaringInitAnalyze(ColumnData &col_data, PhysicalType type) {
 	// check if the storage version we are writing to supports roaring
 	const auto storage_version = col_data.GetStorageManager().GetStorageVersion();
-	if (storage_version < 4 || (type == PhysicalType::BOOL && storage_version < 7)) {
+	// before: serialization version 4 and ser version 7
+	if (StorageManager::IsPriorToVersion(StorageVersion::V1_2_0, storage_version) ||
+	    (type == PhysicalType::BOOL && StorageManager::IsPriorToVersion(StorageVersion::V1_5_0, storage_version))) {
 		// compatibility mode with old versions - disable roaring
 		return nullptr;
 	}
-	CompressionInfo info(col_data.GetBlockManager());
-	auto state = make_uniq<RoaringAnalyzeState>(info);
+	auto state = make_uniq<RoaringAnalyzeState>(col_data.GetBlockManager());
 	return std::move(state);
 }
 template <PhysicalType TYPE>
-bool RoaringAnalyze(AnalyzeState &state, Vector &input, idx_t count) {
+bool RoaringAnalyze(AnalyzeState &state, const Vector &input) {
 	auto &analyze_state = state.Cast<RoaringAnalyzeState>();
-	analyze_state.Analyze<TYPE>(input, count);
+	analyze_state.Analyze<TYPE>(input);
 	return true;
 }
 
@@ -198,9 +198,9 @@ unique_ptr<CompressionState> RoaringInitCompression(ColumnDataCheckpointData &ch
 }
 
 template <PhysicalType TYPE>
-void RoaringCompress(CompressionState &state_p, Vector &scan_vector, idx_t count) {
+void RoaringCompress(CompressionState &state_p, const Vector &scan_vector) {
 	auto &state = state_p.Cast<RoaringCompressState>();
-	state.Compress<TYPE>(scan_vector, count);
+	state.Compress<TYPE>(scan_vector);
 }
 
 void RoaringFinalizeCompress(CompressionState &state_p) {
@@ -209,85 +209,83 @@ void RoaringFinalizeCompress(CompressionState &state_p) {
 }
 
 unique_ptr<SegmentScanState> RoaringInitScan(const QueryContext &context, ColumnSegment &segment) {
-	auto result = make_uniq<RoaringScanState>(segment);
+	auto result = make_uniq<RoaringScanState>(context, segment);
 	return std::move(result);
 }
 
 //===--------------------------------------------------------------------===//
 // Scan base data
 //===--------------------------------------------------------------------===//
-void ExtractValidityMaskToData(Vector &src, Vector &dst, idx_t offset, idx_t scan_count) {
-	// Get src's validity mask
-	auto &validity = FlatVector::Validity(src);
-
-	auto write_ptr = dst.GetData() + offset;
-	if (validity.AllValid()) {
+void ExtractValidityMaskToData(const ValidityMask &validity, Vector &dst, idx_t offset, idx_t scan_count) {
+	auto write_ptr = FlatVector::GetDataMutable<uint8_t>(dst) + offset;
+	if (validity.CannotHaveNull()) {
 		memset(write_ptr, 1, scan_count); // 1 is for valid
 	} else if (scan_count % BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE == 0) {
 		// "Bit-Unpack" src's validity_mask and put it in dst's data
-		BitpackingPrimitives::UnPackBuffer<uint8_t>(dst.GetData() + offset, data_ptr_cast(validity.GetData()),
-		                                            scan_count, 1);
+		BitpackingPrimitives::UnPackBuffer<uint8_t>(write_ptr, data_ptr_cast(validity.GetData()), scan_count, 1);
 	} else {
 		// Because UnPackBuffer writes in batches of BITPACKING_ALGORITHM_GROUP_SIZE, we create a tmp_buffer first to
 		// prevent overflow in the case dst is smaller than the batch.
-		const auto tmp_buffer =
-		    Vector(dst.GetType(), AlignValue<idx_t, BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE>(scan_count));
-		BitpackingPrimitives::UnPackBuffer<uint8_t>(tmp_buffer.GetData(), data_ptr_cast(validity.GetData()), scan_count,
-		                                            1);
-		memcpy(write_ptr, tmp_buffer.GetData(), scan_count);
+		auto tmp_data = make_uniq_array<uint8_t>(
+		    AlignValue<idx_t, BitpackingPrimitives::BITPACKING_ALGORITHM_GROUP_SIZE>(scan_count));
+		BitpackingPrimitives::UnPackBuffer<uint8_t>(tmp_data.get(), data_ptr_cast(validity.GetData()), scan_count, 1);
+		memcpy(write_ptr, tmp_data.get(), scan_count);
 	}
 }
+
 void RoaringScanPartial(ColumnSegment &segment, ColumnScanState &state, idx_t scan_count, Vector &result,
                         idx_t result_offset) {
 	auto &scan_state = state.scan_state->Cast<RoaringScanState>();
 	auto start = state.GetPositionInSegment();
-
-	scan_state.ScanPartial(start, result, result_offset, scan_count);
+	auto &result_mask = FlatVector::ValidityMutable(result);
+	scan_state.ScanPartial(start, result_mask, result_offset, scan_count);
 }
 void RoaringScanPartialBoolean(ColumnSegment &segment, ColumnScanState &state, idx_t scan_count, Vector &result,
                                idx_t result_offset) {
 	auto &scan_state = state.scan_state->Cast<RoaringScanState>();
 	auto start = state.GetPositionInSegment();
 
-	Vector dummy(LogicalType::UBIGINT, false, false, scan_count);
-	scan_state.ScanPartial(start, dummy, 0, scan_count);
-	ExtractValidityMaskToData(dummy, result, result_offset, scan_count);
+	ValidityMask mask(scan_count);
+	scan_state.ScanPartial(start, mask, 0, scan_count);
+	ExtractValidityMaskToData(mask, result, result_offset, scan_count);
 }
 void RoaringScan(ColumnSegment &segment, ColumnScanState &state, idx_t scan_count, Vector &result) {
+	result.Flatten();
 	RoaringScanPartial(segment, state, scan_count, result, 0);
 }
 
 void RoaringScanBoolean(ColumnSegment &segment, ColumnScanState &state, idx_t scan_count, Vector &result) {
-	// Dummy vector, only created to capture the booleans in the validity mask, as the current RoaringScan populates the
-	// scanned data in the vector's validity mask
-	Vector dummy(LogicalType::UBIGINT, false, false, scan_count);
-	RoaringScan(segment, state, scan_count, dummy);
-	ExtractValidityMaskToData(dummy, result, 0, scan_count);
+	auto &scan_state = state.scan_state->Cast<RoaringScanState>();
+	auto start = state.GetPositionInSegment();
+
+	ValidityMask mask(scan_count);
+	scan_state.ScanPartial(start, mask, 0, scan_count);
+	ExtractValidityMaskToData(mask, result, 0, scan_count);
 }
 
 //===--------------------------------------------------------------------===//
 // Fetch
 //===--------------------------------------------------------------------===//
 void RoaringFetchRow(ColumnSegment &segment, ColumnFetchState &state, row_t row_id, Vector &result, idx_t result_idx) {
-	RoaringScanState scan_state(segment);
+	RoaringScanState scan_state(state.context, segment);
 
 	idx_t internal_offset;
 	idx_t container_idx = scan_state.GetContainerIndex(static_cast<idx_t>(row_id), internal_offset);
 	auto &container_state = scan_state.LoadContainer(container_idx, internal_offset);
 
-	scan_state.ScanInternal(container_state, 1, result, result_idx);
+	scan_state.ScanInternal(container_state, 1, FlatVector::ValidityMutable(result), result_idx);
 }
 void RoaringFetchRowBoolean(ColumnSegment &segment, ColumnFetchState &state, row_t row_id, Vector &result,
                             idx_t result_idx) {
-	RoaringScanState scan_state(segment);
+	RoaringScanState scan_state(state.context, segment);
 
 	idx_t internal_offset;
 	idx_t container_idx = scan_state.GetContainerIndex(static_cast<idx_t>(row_id), internal_offset);
 	auto &container_state = scan_state.LoadContainer(container_idx, internal_offset);
 
-	Vector dummy(LogicalType::UBIGINT, false, false, 1);
-	scan_state.ScanInternal(container_state, 1, dummy, 0);
-	ExtractValidityMaskToData(dummy, result, result_idx, 1);
+	ValidityMask validity(1);
+	scan_state.ScanInternal(container_state, 1, validity, 0);
+	ExtractValidityMaskToData(validity, result, result_idx, 1);
 }
 
 void RoaringSkip(ColumnSegment &segment, ColumnScanState &state, idx_t skip_count) {
@@ -334,10 +332,12 @@ CompressionFunction GetCompressionFunction(PhysicalType data_type) {
 	default:
 		throw InternalException("Roaring GetCompressionFunction, type %s not handled", EnumUtil::ToString(data_type));
 	}
-	return CompressionFunction(CompressionType::COMPRESSION_ROARING, data_type, roaring::RoaringInitAnalyze, analyze,
+	CompressionFunction result(CompressionType::COMPRESSION_ROARING, data_type, roaring::RoaringInitAnalyze, analyze,
 	                           roaring::RoaringFinalAnalyze, roaring::RoaringInitCompression, compress,
 	                           roaring::RoaringFinalizeCompress, roaring::RoaringInitScan, scan, scan_partial,
 	                           fetch_row, roaring::RoaringSkip, roaring::RoaringInitSegment);
+	result.zero_initialize_segments = false;
+	return result;
 }
 
 CompressionFunction RoaringCompressionFun::GetFunction(PhysicalType type) {

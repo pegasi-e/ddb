@@ -2,6 +2,8 @@
 
 #include "duckdb/common/types/constraint_conflict_info.hpp"
 #include "duckdb/execution/index/art/art.hpp"
+#include "duckdb/storage/data_table.hpp"
+#include "duckdb/transaction/local_storage.hpp"
 
 namespace duckdb {
 
@@ -41,9 +43,10 @@ bool ConflictManager::IsConflict(LookupResultType type) {
 	}
 }
 
-// start Anybase changes
+//begin Anybase changes
 template <class CALLBACK_TYPE>
 bool ConflictManager::AddHitInternal(const idx_t index_in_chunk, const CALLBACK_TYPE &callback) {
+//end Anybase changes
 	D_ASSERT(index_in_chunk < chunk_size);
 	if (ShouldThrow(index_in_chunk)) {
 		return true;
@@ -63,18 +66,23 @@ bool ConflictManager::AddHitInternal(const idx_t index_in_chunk, const CALLBACK_
 	if (finished) {
 		return false;
 	}
+	//begin Anybase changes
 	callback();
+	//end Anybase changes
 	return false;
 }
 
 bool ConflictManager::AddHit(const idx_t index_in_chunk, const row_t row_id) {
+	//begin Anybase changes
 	return AddHitInternal(index_in_chunk, [&]() { AddRowId(index_in_chunk, row_id); });
+	//end Anybase changes
 }
 
 bool ConflictManager::AddSecondHit(const idx_t index_in_chunk, const row_t row_id) {
+	//begin Anybase changes
 	return AddHitInternal(index_in_chunk, [&]() { AddSecondRowId(index_in_chunk, row_id); });
+	//end Anybase changes
 }
-// end Anybase changes
 
 bool ConflictManager::AddNull(const idx_t index_in_chunk) {
 	D_ASSERT(index_in_chunk < chunk_size);
@@ -131,7 +139,9 @@ bool ConflictManager::ShouldThrow(const idx_t index_in_chunk) const {
 
 	// If we have already seen a conflict for this index, then we don't throw.
 	D_ASSERT(mode == ConflictManagerMode::THROW);
+	//begin Anybase changes
 	return !HasRecordedConflict(index_in_chunk);
+	//end Anybase changes
 }
 
 bool ConflictManager::IgnoreNulls() const {

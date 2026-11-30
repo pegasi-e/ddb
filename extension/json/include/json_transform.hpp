@@ -10,8 +10,10 @@
 
 #include "duckdb/common/column_index.hpp"
 #include "duckdb/common/optional_ptr.hpp"
+#include "duckdb/function/cast/default_casts.hpp"
 #include "duckdb/function/scalar/strftime_format.hpp"
 #include "json_common.hpp"
+#include "json_enums.hpp"
 
 namespace duckdb {
 
@@ -22,7 +24,7 @@ class JSONReader;
 struct JSONTransformOptions {
 public:
 	JSONTransformOptions();
-	JSONTransformOptions(bool strict_cast, bool error_duplicate_key, bool error_missing_key, bool error_unkown_key);
+	JSONTransformOptions(bool strict_cast, bool error_duplicate_key, bool error_missing_key, bool error_unknown_key);
 
 public:
 	//! Throws an error if the cast doesn't work (instead of NULL-ing it)
@@ -33,9 +35,14 @@ public:
 	bool error_missing_key = false;
 	//! Throws an error if an object has a key we didn't know about
 	bool error_unknown_key = false;
+	//! How object keys are matched to names
+	JSONKeyMatch key_match = JSONKeyMatch::EXACT;
 
 	//! Whether to delay the error when transforming (e.g., when non-strict casting or reading from file)
 	bool delay_error = false;
+	//! Whether the documents keep numbers as text (JSONCommon::NumbersAsRaw): nested values become strings through
+	//! JSONRawNumberWriter, so that they read the same as without the DECIMAL column
+	bool numbers_as_raw = false;
 	//! Date format used for parsing (can be NULL)
 	optional_ptr<const DateFormatMap> date_format_map = nullptr;
 	//! String to store errors in

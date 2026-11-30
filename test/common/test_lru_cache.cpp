@@ -19,6 +19,29 @@ struct TestValue {
 	}
 };
 
+struct MoveOnlyKey {
+	explicit MoveOnlyKey(int value_p) : value(value_p) {
+	}
+	MoveOnlyKey(MoveOnlyKey &&) = default;
+	MoveOnlyKey &operator=(MoveOnlyKey &&) = default;
+	MoveOnlyKey(const MoveOnlyKey &) = delete;
+	MoveOnlyKey &operator=(const MoveOnlyKey &) = delete;
+
+	int value;
+};
+
+struct MoveOnlyKeyHash {
+	size_t operator()(const MoveOnlyKey &key) const {
+		return std::hash<int>()(key.value);
+	}
+};
+
+struct MoveOnlyKeyEqual {
+	bool operator()(const MoveOnlyKey &lhs, const MoveOnlyKey &rhs) const {
+		return lhs.value == rhs.value;
+	}
+};
+
 } // namespace
 
 TEST_CASE("LRU Cache Basic Operations", "[lru_cache]") {
@@ -134,6 +157,60 @@ TEST_CASE("LRU Cache Eviction", "[lru_cache]") {
 		REQUIRE(cache.Get("key3") != nullptr);
 		REQUIRE(cache.Get("key4") != nullptr);
 	}
+}
+
+TEST_CASE("LRU Cache Move-Only Key", "[lru_cache]") {
+	SharedLruCache<MoveOnlyKey, TestValue, DefaultPayload, MoveOnlyKeyHash, MoveOnlyKeyEqual> cache(2);
+
+	auto val1 = make_shared_ptr<TestValue>(1);
+	auto val2 = make_shared_ptr<TestValue>(2);
+	auto val3 = make_shared_ptr<TestValue>(3);
+	auto val4 = make_shared_ptr<TestValue>(4);
+
+	cache.Put(MoveOnlyKey(1), val1);
+	cache.Put(MoveOnlyKey(2), val2);
+
+	MoveOnlyKey key1(1);
+	REQUIRE(cache.Get(key1)->value == 1);
+
+	cache.Put(MoveOnlyKey(3), val3);
+
+	MoveOnlyKey key2(2);
+	REQUIRE(cache.Get(key2) == nullptr);
+	REQUIRE(cache.Get(key1)->value == 1);
+
+	cache.Put(MoveOnlyKey(1), val4);
+	REQUIRE(cache.Get(key1)->value == 4);
+	REQUIRE(cache.Size() == 2);
+}
+
+TEST_CASE("LRU Cache Single Entry Eviction", "[lru_cache]") {
+	DuckDB db;
+	auto &buffer_pool = db.instance->GetBufferPool();
+	SharedLruCache<string, TestValue, BufferPoolPayload> cache(0);
+	REQUIRE(!cache.EvictLeastRecentlyUsed());
+
+	for (idx_t i = 1; i <= 3; i++) {
+		const idx_t weight = i == 1 ? 0 : 100;
+		auto reservation = make_uniq<TempBufferPoolReservation>(MemoryTag::OBJECT_CACHE, buffer_pool, weight);
+		cache.Put(StringUtil::Format("key%llu", i), make_shared_ptr<TestValue>(i), std::move(reservation));
+	}
+	REQUIRE(cache.Get("key1") != nullptr);
+	REQUIRE(cache.EvictLeastRecentlyUsed());
+	REQUIRE(cache.Get("key2") == nullptr);
+	REQUIRE(cache.Size() == 2);
+	REQUIRE(cache.CurrentTotalWeight() == 100);
+
+	REQUIRE(cache.Get("key3") != nullptr);
+	// Removing a zero-weight entry still reports progress.
+	REQUIRE(cache.EvictLeastRecentlyUsed());
+	REQUIRE(cache.Get("key1") == nullptr);
+	REQUIRE(cache.Size() == 1);
+	REQUIRE(cache.CurrentTotalWeight() == 100);
+	REQUIRE(cache.EvictLeastRecentlyUsed());
+	REQUIRE(cache.IsEmpty());
+	REQUIRE(cache.CurrentTotalWeight() == 0);
+	REQUIRE(!cache.EvictLeastRecentlyUsed());
 }
 
 TEST_CASE("LRU Cache Unlimited Memory", "[lru_cache]") {

@@ -35,6 +35,7 @@
 namespace duckdb {
 
 static linenoiseCompletionCallback *completionCallback = NULL;
+static linenoiseFormatCallback *formatCallback = NULL;
 
 int linenoiseHistoryAdd(const char *line);
 
@@ -43,6 +44,40 @@ int linenoiseHistoryAdd(const char *line);
 /* Register a callback function to be called for tab-completion. */
 void Linenoise::SetCompletionCallback(linenoiseCompletionCallback *fn) {
 	completionCallback = fn;
+}
+
+/* Register a callback function to be called to format the input before returning it to the shell. */
+void Linenoise::SetFormatCallback(linenoiseFormatCallback *fn) {
+	formatCallback = fn;
+}
+
+void Linenoise::Format() {
+	if (!formatCallback) {
+		return;
+	}
+	buf[len] = '\0';
+	char *formatted = formatCallback(buf);
+	if (!formatted) {
+		return;
+	}
+	// The formatter returns \n line endings, but linenoise multiline mode uses \r\n
+	// internally. Convert \n -> \r\n so RefreshLine() renders correctly.
+	// The \r\n -> \n rewrite in Edit() will convert them back before returning.
+	string converted;
+	for (const char *p = formatted; *p; p++) {
+		if (*p == '\n' && (p == formatted || *(p - 1) != '\r')) {
+			converted += '\r';
+		}
+		converted += *p;
+	}
+	free(formatted);
+	if (converted.size() >= buflen) {
+		return;
+	}
+	memcpy(buf, converted.c_str(), converted.size() + 1);
+	len = converted.size();
+	pos = len;
+	RefreshLine();
 }
 
 CompletionType Linenoise::GetCompletionType(const char *type) {
@@ -132,6 +167,31 @@ bool Linenoise::CompleteLine(KeyPress &next_key) {
 		if (has_ties) {
 			// if there are ties we don't auto-complete immediately
 			// instead we display the list of suggestions
+			// but first, complete up to the longest common prefix (like shell behavior)
+			auto &first = completions[0].completion;
+			// only consider the completed part - the text after the cursor is shared by all completions
+			idx_t common_len = first.size();
+			for (auto &completion : completions) {
+				common_len = MinValue<idx_t>(common_len, completion.cursor_pos);
+			}
+			for (idx_t i = 1; i < completions.size(); i++) {
+				auto &other = completions[i].completion;
+				idx_t min_len = MinValue<idx_t>(common_len, other.size());
+				idx_t j;
+				for (j = 0; j < min_len; j++) {
+					if (first[j] != other[j]) {
+						break;
+					}
+				}
+				common_len = j;
+			}
+			if (common_len > (idx_t)pos) {
+				// there is a common prefix longer than the input before the cursor - apply it
+				string suffix(buf + pos, len - pos);
+				int nwritten = snprintf(buf, buflen, "%.*s%s", (int)common_len, first.c_str(), suffix.c_str());
+				len = MinValue<idx_t>((idx_t)nwritten, buflen - 1);
+				pos = MinValue<idx_t>(common_len, len);
+			}
 			completion_idx = optional_idx();
 			render_completion_suggestion = true;
 		} else {
@@ -234,7 +294,10 @@ bool Linenoise::CompleteLine(KeyPress &next_key) {
 			}
 			/* Update buffer and return */
 			int nwritten = snprintf(buf, buflen, "%s", accepted_completion.completion.c_str());
-			pos = accepted_completion.cursor_pos;
+			if (nwritten > (int)buflen - 1) {
+				nwritten = (int)buflen - 1;
+			}
+			pos = MinValue<idx_t>(accepted_completion.cursor_pos, nwritten);
 			len = nwritten;
 		}
 	}
@@ -291,7 +354,7 @@ size_t Linenoise::ComputeRenderWidth(const char *buf, size_t len) {
 		}
 
 		// --- 4. Handle UTF-8 grapheme clusters ---
-		int codepoint = duckdb::Utf8Proc::UTF8ToCodepoint(buf + cpos, sz);
+		int codepoint = duckdb::Utf8Proc::UTF8ToCodepoint(buf + cpos, sz, len - cpos);
 		if (codepoint < 0) {
 			// invalid byte, treat as width 1
 			cpos++;
@@ -352,7 +415,7 @@ void Linenoise::NextPosition(const char *buf, size_t len, size_t &cpos, int &row
 	}
 	int sz;
 	int char_render_width;
-	if (duckdb::Utf8Proc::UTF8ToCodepoint(buf + cpos, sz) < 0) {
+	if (duckdb::Utf8Proc::UTF8ToCodepoint(buf + cpos, sz, len - cpos) < 0) {
 		char_render_width = 1;
 		cpos++;
 	} else {
@@ -737,7 +800,6 @@ void Linenoise::EditSwapCharacter() {
 	if (pos == 0 || len < 2) {
 		return;
 	}
-	char temp_buffer[128];
 	if (pos + 1 > len) {
 		pos = PrevChar();
 	}
@@ -745,9 +807,9 @@ void Linenoise::EditSwapCharacter() {
 	int next_pos = NextChar();
 	int prev_char_size = pos - prev_pos;
 	int cur_char_size = next_pos - pos;
-	memcpy(temp_buffer, buf + prev_pos, prev_char_size);
+	std::string temp_buffer(buf + prev_pos, prev_char_size);
 	memmove(buf + prev_pos, buf + pos, cur_char_size);
-	memcpy(buf + prev_pos + cur_char_size, temp_buffer, prev_char_size);
+	memcpy(buf + prev_pos + cur_char_size, temp_buffer.c_str(), prev_char_size);
 	pos = next_pos;
 	RefreshLine();
 }
@@ -893,6 +955,10 @@ void Linenoise::AcceptSearch() {
 		auto match = search_matches[search_index];
 		auto history_entry = History::GetEntry(match.history_index);
 		auto history_len = strlen(history_entry);
+		if (history_len >= buflen) {
+			CancelSearch();
+			return;
+		}
 		memcpy(buf, history_entry, history_len);
 		buf[history_len] = '\0';
 		pos = match.match_end;
@@ -1191,7 +1257,7 @@ struct KeyPressEntry {
 bool Linenoise::TryGetKeyPress(int fd, KeyPress &key_press) {
 	if (BufferedKeyPresses::TryGetKeyPress(key_press)) {
 		// there are still characters left to consume
-		has_more_data = BufferedKeyPresses::HasMoreData();
+		has_more_data = BufferedKeyPresses::HasMoreData() || Terminal::HasMoreData(ifd);
 		return true;
 	}
 #if defined(_WIN32) || defined(WIN32)
@@ -1575,6 +1641,7 @@ int Linenoise::Edit() {
 			// final refresh before returning control to the shell
 			continuation_markers = false;
 			History::RemoveLastEntry();
+			Format();
 			if (Terminal::IsMultiline()) {
 				if (pos == len) {
 					// already at the end - only refresh

@@ -5,11 +5,13 @@
 #include "duckdb/common/types/date.hpp"
 #include "duckdb/common/types/timestamp.hpp"
 #include "duckdb/common/types/time.hpp"
+#include "duckdb/common/types/hugeint.hpp"
 #include "duckdb/common/types/cast_helpers.hpp"
 #include "duckdb/common/operator/add.hpp"
 #include "duckdb/common/operator/multiply.hpp"
 #include "duckdb/common/operator/subtract.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/common/limits.hpp"
 
 namespace duckdb {
 
@@ -37,7 +39,7 @@ bool Interval::FromString(const string &str, interval_t &result) {
 }
 
 template <class T>
-bool IntervalTryAddition(T &target, int64_t input, int64_t multiplier, string *error_message, int64_t fraction = 0) {
+bool IntervalTryAddition(T &target, int64_t input, int64_t multiplier, string *error_message, double fraction = 0) {
 	int64_t addition;
 	if (!TryMultiplyOperator::Operation<int64_t, int64_t, int64_t>(input, multiplier, addition)) {
 		AssignOutOfRangeErrorOrThrow("interval value is out of range", error_message);
@@ -52,10 +54,8 @@ bool IntervalTryAddition(T &target, int64_t input, int64_t multiplier, string *e
 		AssignOutOfRangeErrorOrThrow("interval value is out of range", error_message);
 		return false;
 	}
-	if (fraction) {
-		//	Add in (fraction * multiplier) / MICROS_PER_SEC
-		//	This is always in range
-		addition = (fraction * multiplier) / Interval::MICROS_PER_SEC;
+	if (std::fabs(fraction) > 1e-10) {
+		addition = static_cast<int64_t>(round(fraction * static_cast<double>(multiplier)));
 		if (!TryCast::Operation<int64_t, T>(addition, addition_base)) {
 			AssignInvalidInputErrorOrThrow(CastExceptionText<int64_t, T>(addition), error_message);
 			return false;
@@ -74,7 +74,7 @@ bool Interval::FromCString(const char *str, idx_t len, interval_t &result, strin
 	bool negative;
 	bool found_any = false;
 	int64_t number;
-	int64_t fraction;
+	double fraction;
 	DatePartSpecifier specifier;
 	string specifier_str;
 
@@ -147,12 +147,15 @@ interval_parse_number:
 		}
 		fraction = 0;
 		if (pos < len && str[pos] == '.') {
-			// we expect some microseconds
-			int32_t mult = 100000;
-			for (++pos; pos < len && StringUtil::CharacterIsDigit(str[pos]); ++pos, mult /= 10) {
-				if (mult > 0) {
-					fraction += int64_t(str[pos] - '0') * mult;
+			idx_t frac_start = 0;
+			for (++pos; pos < len && StringUtil::CharacterIsDigit(str[pos]); ++pos) {
+				if (frac_start == 0) {
+					frac_start = pos;
 				}
+			}
+			if (frac_start != 0) {
+				string_t frac_string(str + frac_start - 1, UnsafeNumericCast<uint32_t>(pos - frac_start + 1));
+				fraction = Cast::Operation<string_t, double>(frac_string);
 			}
 		}
 		if (negative) {
@@ -165,14 +168,13 @@ interval_parse_time : {
 	// parse the remainder of the time as a Time type
 	dtime_t time;
 	idx_t pos;
-	if (!Time::TryConvertInterval(str + start_pos, len - start_pos, pos, time)) {
+	if (!Time::TryConvertInterval(str + start_pos, len - start_pos, pos, time, false, nullptr, negative)) {
 		return false;
 	}
-	result.micros += time.micros;
-	found_any = true;
-	if (negative) {
-		result.micros = -result.micros;
+	if (!IntervalTryAddition<int64_t>(result.micros, time.value, 1, error_message)) {
+		return false;
 	}
+	found_any = true;
 	goto end_of_string;
 }
 interval_parse_identifier:
@@ -200,10 +202,8 @@ interval_parse_identifier:
 
 	// Special case SS[.FFFFFF] - implied SECONDS/MICROSECONDS
 	if (specifier_str.empty() && !found_any) {
-		if (!IntervalTryAddition<int64_t>(result.micros, number, MICROS_PER_SEC, error_message)) {
-			return false;
-		}
-		if (!IntervalTryAddition<int64_t>(result.micros, fraction, 1, error_message)) {
+		if (!IntervalTryAddition<int64_t>(result.micros, number, MICROS_PER_SEC, error_message) ||
+		    !IntervalTryAddition<int64_t>(result.micros, 0, MICROS_PER_SEC, error_message, fraction)) {
 			return false;
 		}
 		found_any = true;
@@ -246,47 +246,57 @@ interval_parse_identifier:
 			return false;
 		}
 		break;
-	case DatePartSpecifier::QUARTER:
-		if (!IntervalTryAddition<int32_t>(result.months, number, MONTHS_PER_QUARTER, error_message, fraction)) {
+	case DatePartSpecifier::QUARTER: {
+		if (!IntervalTryAddition<int32_t>(result.months, number, MONTHS_PER_QUARTER, error_message)) {
 			return false;
 		}
 		// Reduce to fraction of a month
-		fraction *= MONTHS_PER_QUARTER;
-		fraction %= MICROS_PER_SEC;
+		int32_t month = static_cast<int32_t>(fraction * MONTHS_PER_QUARTER);
+		if (!IntervalTryAddition<int32_t>(result.months, month, 1, error_message)) {
+			return false;
+		}
+		fraction = fraction * MONTHS_PER_QUARTER - month;
 		if (!IntervalTryAddition<int32_t>(result.days, 0, DAYS_PER_MONTH, error_message, fraction)) {
 			return false;
 		}
 		break;
-	case DatePartSpecifier::MONTH:
+	}
+	case DatePartSpecifier::MONTH: {
 		if (!IntervalTryAddition<int32_t>(result.months, number, 1, error_message)) {
 			return false;
 		}
-		if (!IntervalTryAddition<int32_t>(result.days, 0, DAYS_PER_MONTH, error_message, fraction)) {
+		int32_t day = static_cast<int32_t>(fraction * DAYS_PER_MONTH);
+		if (!IntervalTryAddition<int32_t>(result.days, day, 1, error_message)) {
 			return false;
 		}
-		break;
-	case DatePartSpecifier::DAY:
-		if (!IntervalTryAddition<int32_t>(result.days, number, 1, error_message)) {
-			return false;
-		}
+		fraction = fraction * DAYS_PER_MONTH - day;
 		if (!IntervalTryAddition<int64_t>(result.micros, 0, MICROS_PER_DAY, error_message, fraction)) {
 			return false;
 		}
 		break;
-	case DatePartSpecifier::WEEK:
-		if (!IntervalTryAddition<int32_t>(result.days, number, DAYS_PER_WEEK, error_message, fraction)) {
+	}
+	case DatePartSpecifier::DAY:
+		if (!IntervalTryAddition<int32_t>(result.days, number, 1, error_message) ||
+		    !IntervalTryAddition<int64_t>(result.micros, 0, MICROS_PER_DAY, error_message, fraction)) {
+			return false;
+		}
+		break;
+	case DatePartSpecifier::WEEK: {
+		if (!IntervalTryAddition<int32_t>(result.days, number, DAYS_PER_WEEK, error_message)) {
 			return false;
 		}
 		// Reduce to fraction of a day
-		fraction *= DAYS_PER_WEEK;
-		fraction %= MICROS_PER_SEC;
+		int32_t day = static_cast<int32_t>(fraction * DAYS_PER_WEEK);
+		if (!IntervalTryAddition<int32_t>(result.days, day, 1, error_message)) {
+			return false;
+		}
+		fraction = fraction * DAYS_PER_WEEK - day;
 		if (!IntervalTryAddition<int64_t>(result.micros, 0, MICROS_PER_DAY, error_message, fraction)) {
 			return false;
 		}
 		break;
+	}
 	case DatePartSpecifier::MICROSECONDS:
-		// Round the fraction
-		number += (fraction * 2) / MICROS_PER_SEC;
 		if (!IntervalTryAddition<int64_t>(result.micros, number, 1, error_message)) {
 			return false;
 		}
@@ -343,8 +353,10 @@ interval_parse_ago:
 		}
 	}
 	// invert all the values
-	if (result.months == NumericLimits<int32_t>::Minimum() || result.days == NumericLimits<int32_t>::Minimum()) {
-		throw OutOfRangeException("AGO interval value is out of range");
+	if (result.months == NumericLimits<int32_t>::Minimum() || result.days == NumericLimits<int32_t>::Minimum() ||
+	    result.micros == NumericLimits<int64_t>::Minimum()) {
+		AssignOutOfRangeErrorOrThrow("AGO interval value is out of range", error_message);
+		return false;
 	}
 
 	result.months = -result.months;
@@ -500,13 +512,13 @@ interval_t Interval::GetAge(TimestampComponents ts1, TimestampComponents ts2, bo
 	interval_t interval;
 	interval.months = year_diff * MONTHS_PER_YEAR + month_diff;
 	interval.days = day_diff;
-	interval.micros = Time::FromTime(hour_diff, min_diff, sec_diff, micros_diff).micros;
+	interval.micros = Time::FromTime(hour_diff, min_diff, sec_diff, micros_diff).value;
 
 	return interval;
 }
 
 interval_t Interval::GetAge(timestamp_t timestamp_1, timestamp_t timestamp_2) {
-	D_ASSERT(Timestamp::IsFinite(timestamp_1) && Timestamp::IsFinite(timestamp_2));
+	D_ASSERT(timestamp_1.IsFinite() && timestamp_2.IsFinite());
 
 	auto ts_component1 = Timestamp::GetComponents(timestamp_1);
 	auto ts_component2 = Timestamp::GetComponents(timestamp_2);
@@ -515,16 +527,38 @@ interval_t Interval::GetAge(timestamp_t timestamp_1, timestamp_t timestamp_2) {
 }
 
 interval_t Interval::GetDifference(timestamp_t timestamp_1, timestamp_t timestamp_2) {
-	if (!Timestamp::IsFinite(timestamp_1) || !Timestamp::IsFinite(timestamp_2)) {
+	if (!timestamp_1.IsFinite() || !timestamp_2.IsFinite()) {
 		throw InvalidInputException("Cannot subtract infinite timestamps");
 	}
 	const auto us_1 = Timestamp::GetEpochMicroSeconds(timestamp_1);
 	const auto us_2 = Timestamp::GetEpochMicroSeconds(timestamp_2);
 	int64_t delta_us;
-	if (!TrySubtractOperator::Operation(us_1, us_2, delta_us)) {
+	if (TrySubtractOperator::Operation(us_1, us_2, delta_us)) {
+		return FromMicro(delta_us);
+	}
+	// the days between two finite timestamps always fit, even when their microseconds do not
+	const auto delta = Hugeint::Convert(us_1) - Hugeint::Convert(us_2);
+	const auto micros_per_day = Hugeint::Convert(Interval::MICROS_PER_DAY);
+	interval_t result;
+	result.months = 0;
+	if (!Hugeint::TryCast(delta / micros_per_day, result.days) ||
+	    !Hugeint::TryCast(delta % micros_per_day, result.micros)) {
 		throw ConversionException("Timestamp difference is out of bounds");
 	}
-	return FromMicro(delta_us);
+	return result;
+}
+
+int64_t Interval::GetDifferenceInUnits(int64_t start_us, int64_t end_us, int64_t micros_per_unit) {
+	int64_t delta_us;
+	if (TrySubtractOperator::Operation(end_us, start_us, delta_us)) {
+		return delta_us / micros_per_unit;
+	}
+	const auto delta = Hugeint::Convert(end_us) - Hugeint::Convert(start_us);
+	int64_t units;
+	if (!Hugeint::TryCast(delta / Hugeint::Convert(micros_per_unit), units)) {
+		throw OutOfRangeException("Overflow in the difference of two timestamps");
+	}
+	return units;
 }
 
 interval_t Interval::FromMicro(int64_t delta_us) {
@@ -537,6 +571,15 @@ interval_t Interval::FromMicro(int64_t delta_us) {
 }
 
 interval_t Interval::Invert(interval_t interval) {
+	if (interval.days == NumericLimits<int32_t>::Minimum()) {
+		throw OutOfRangeException("Interval days value out of range");
+	}
+	if (interval.micros == NumericLimits<int64_t>::Minimum()) {
+		throw OutOfRangeException("Interval micros value out of range");
+	}
+	if (interval.months == NumericLimits<int32_t>::Minimum()) {
+		throw OutOfRangeException("Interval months value out of range");
+	}
 	interval.days = -interval.days;
 	interval.micros = -interval.micros;
 	interval.months = -interval.months;
@@ -544,10 +587,19 @@ interval_t Interval::Invert(interval_t interval) {
 }
 
 date_t Interval::Add(date_t left, interval_t right) {
-	if (!Date::IsFinite(left)) {
-		return left;
-	}
 	date_t result;
+	if (!TryAdd(left, right, result)) {
+		throw OutOfRangeException("Date out of range");
+	}
+	return result;
+}
+
+bool Interval::TryAdd(date_t left, interval_t right, date_t &result) {
+	if (!left.IsFinite()) {
+		result = left;
+		return true;
+	}
+	result = left;
 	if (right.months != 0) {
 		int32_t year, month, day;
 		Date::Convert(left, year, month, day);
@@ -561,35 +613,63 @@ date_t Interval::Add(date_t left, interval_t right) {
 			year--;
 			month += Interval::MONTHS_PER_YEAR;
 		}
+		if (month < 1 || month > Interval::MONTHS_PER_YEAR) {
+			return false;
+		}
 		day = MinValue<int32_t>(day, Date::MonthDays(year, month));
-		result = Date::FromDate(year, month, day);
-	} else {
+		if (!Date::TryFromDate(year, month, day, result)) {
+			return false;
+		}
+	}
+	if (right.days != 0 && !TryAddOperator::Operation(result.days, right.days, result.days)) {
+		return false;
+	}
+	if (right.micros != 0 &&
+	    !TryAddOperator::Operation(result.days, int32_t(right.micros / Interval::MICROS_PER_DAY), result.days)) {
+		return false;
+	}
+	return result.IsFinite();
+}
+
+bool Interval::TryAdd(timestamp_t left, interval_t right, timestamp_t &result) {
+	if (!left.IsFinite()) {
 		result = left;
+		return true;
 	}
-	if (right.days != 0) {
-		if (!TryAddOperator::Operation(result.days, right.days, result.days)) {
-			throw OutOfRangeException("Date out of range");
-		}
+	date_t date;
+	dtime_t time;
+	Timestamp::Convert(left, date, time);
+	date_t new_date;
+	if (!TryAdd(date, right, new_date)) {
+		return false;
 	}
-	if (right.micros != 0) {
-		if (!TryAddOperator::Operation(result.days, int32_t(right.micros / Interval::MICROS_PER_DAY), result.days)) {
-			throw OutOfRangeException("Date out of range");
-		}
+	auto new_time = Interval::Add(time, right, new_date);
+	return Timestamp::TryFromDatetime(new_date, new_time, result);
+}
+
+bool Interval::TryAdd(timestamp_ns_t ns, interval_t interval, timestamp_ns_t &result) {
+	if (!ns.IsFinite()) {
+		result = ns;
+		return true;
 	}
-	if (!Date::IsFinite(result)) {
-		throw OutOfRangeException("Date out of range");
+	timestamp_t us;
+	int64_t nanos;
+	const auto precision = ns.PRECISION / us.PRECISION;
+	Timestamp::SplitTime(ns.value, precision, us.value, nanos);
+	if (!Interval::TryAdd(us, interval, us)) {
+		return false;
 	}
-	return result;
+	return Timestamp::TryCombineUnits(us.value, nanos, precision, result.value);
 }
 
 dtime_t Interval::Add(dtime_t left, interval_t right, date_t &date) {
 	int64_t diff = right.micros - ((right.micros / Interval::MICROS_PER_DAY) * Interval::MICROS_PER_DAY);
 	left += diff;
-	if (left.micros >= Interval::MICROS_PER_DAY) {
-		left.micros -= Interval::MICROS_PER_DAY;
+	if (left.value >= Interval::MICROS_PER_DAY) {
+		left.value -= Interval::MICROS_PER_DAY;
 		date.days++;
-	} else if (left.micros < 0) {
-		left.micros += Interval::MICROS_PER_DAY;
+	} else if (left.value < 0) {
+		left.value += Interval::MICROS_PER_DAY;
 		date.days--;
 	}
 	return left;
@@ -600,7 +680,7 @@ dtime_tz_t Interval::Add(dtime_tz_t left, interval_t right, date_t &date) {
 }
 
 timestamp_t Interval::Add(timestamp_t left, interval_t right) {
-	if (!Timestamp::IsFinite(left)) {
+	if (!left.IsFinite()) {
 		return left;
 	}
 	date_t date;
@@ -609,6 +689,13 @@ timestamp_t Interval::Add(timestamp_t left, interval_t right) {
 	auto new_date = Interval::Add(date, right);
 	auto new_time = Interval::Add(time, right, new_date);
 	return Timestamp::FromDatetime(new_date, new_time);
+}
+
+timestamp_ns_t Interval::Add(timestamp_ns_t ns, interval_t interval) {
+	if (!TryAdd(ns, interval, ns)) {
+		throw OutOfRangeException("Cannot add interval to timestamp_ns");
+	}
+	return ns;
 }
 
 } // namespace duckdb

@@ -9,6 +9,7 @@
 #pragma once
 
 #include "duckdb/common/common.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/function/function.hpp"
 
@@ -33,7 +34,7 @@ struct ExpressionState {
 	vector<bool> initialize;
 
 public:
-	void AddChild(Expression &child_expr);
+	void AddChild(const Expression &child_expr);
 	void Finalize();
 	Allocator &GetAllocator();
 	bool HasContext();
@@ -74,6 +75,10 @@ public:
 
 public:
 	unique_ptr<FunctionLocalState> local_state;
+	//! Execution error of the state initialization, thrown on execution so that a surrounding TRY can handle it
+	ErrorData init_error;
+	//! The buffers of all-constant arguments, which can be shared with the input and have to get their size back
+	vector<buffer_ptr<VectorBuffer>> constant_argument_buffers;
 
 private:
 	//! The column index of the "unary" input column that may be a dictionary vector
@@ -81,7 +86,7 @@ private:
 	//! This is the case when the input is "practically unary", i.e., only one non-const input column
 	optional_idx input_col_idx;
 	//! Vector holding the expression executed on the entire dictionary
-	buffer_ptr<VectorChildBuffer> output_dictionary;
+	buffer_ptr<DictionaryEntry> output_dictionary;
 	//! ID of the input dictionary Vector
 	string current_input_dictionary_id;
 };
@@ -91,6 +96,8 @@ struct ExpressionExecutorState {
 
 	unique_ptr<ExpressionState> root_state;
 	ExpressionExecutor *executor = nullptr;
+	//! True while initializing the states below a TRY
+	bool inside_try = false;
 
 	void Verify();
 };

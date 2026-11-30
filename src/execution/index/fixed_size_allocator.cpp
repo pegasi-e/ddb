@@ -1,8 +1,14 @@
 #include "duckdb/execution/index/fixed_size_allocator.hpp"
 
+#include "duckdb/storage/buffer_manager.hpp"
 #include "duckdb/storage/metadata/metadata_reader.hpp"
 
 namespace duckdb {
+
+void FixedSizeAllocator::ThrowInvalidPointer(const IndexPointer ptr) const {
+	throw DataCorruptionException("Index pointer to buffer %llu, segment %llu does not point to an allocated segment",
+	                              ptr.GetBufferId(), ptr.GetOffset());
+}
 
 FixedSizeAllocator::FixedSizeAllocator(const idx_t segment_size, BlockManager &block_manager, MemoryTag memory_tag)
     : block_manager(block_manager), buffer_manager(block_manager.buffer_manager), memory_tag(memory_tag),
@@ -69,10 +75,9 @@ IndexPointer FixedSizeAllocator::New() {
 
 	D_ASSERT(buffers.find(buffer_id) != buffers.end());
 	auto &buffer = buffers.find(buffer_id)->second;
-	auto offset = buffer->GetOffset(bitmask_count, available_segments_per_buffer);
+	auto offset = buffer->AllocateSegment(bitmask_count, available_segments_per_buffer);
 
 	total_segment_count++;
-	buffer->segment_count++;
 
 	// If the buffer is full, we cache the next buffer that we're going to fill.
 	if (buffer->segment_count == available_segments_per_buffer) {
@@ -88,25 +93,16 @@ void FixedSizeAllocator::Free(const IndexPointer ptr) {
 	auto offset = ptr.GetOffset();
 
 	auto buffer_it = buffers.find(buffer_id);
-	D_ASSERT(buffer_it != buffers.end());
+	if (offset >= available_segments_per_buffer || buffer_it == buffers.end()) {
+		ThrowInvalidPointer(ptr);
+	}
 	auto &buffer = buffer_it->second;
 
-	{
-		// Get a handle to the buffer's validity mask (offset 0).
-		SegmentHandle handle(*buffer, 0);
-		const auto bitmask_ptr = handle.GetPtr<validity_t>();
-
-		ValidityMask mask(bitmask_ptr, offset + 1); // FIXME
-		D_ASSERT(!mask.RowIsValid(offset));
-		mask.SetValid(offset);
-	}
-
-	D_ASSERT(total_segment_count > 0);
-	D_ASSERT(buffer->segment_count > 0);
+	buffer->FreeSegment(offset, available_segments_per_buffer);
 
 	// Adjust the allocator fields.
+	D_ASSERT(total_segment_count > 0);
 	total_segment_count--;
-	buffer->segment_count--;
 
 	// Early-out, if the buffer is not empty.
 	if (buffer->segment_count != 0) {
@@ -141,6 +137,13 @@ void FixedSizeAllocator::Reset() {
 	buffers_with_free_space.clear();
 	buffer_with_free_space.SetInvalid();
 	total_segment_count = 0;
+}
+
+void FixedSizeAllocator::DisownBuffers() {
+	for (auto &buffer : buffers) {
+		buffer.second->DisownBlock();
+	}
+	Reset();
 }
 
 idx_t FixedSizeAllocator::GetInMemorySize() const {
@@ -268,6 +271,7 @@ IndexPointer FixedSizeAllocator::VacuumPointer(const IndexPointer old_ptr) {
 
 	auto old_handle = GetHandle(old_ptr);
 	auto new_handle = GetHandle(new_ptr);
+	new_handle.MarkModified();
 
 	memcpy(new_handle.GetPtr(), old_handle.GetPtr(), segment_size);
 	return new_ptr;
@@ -337,8 +341,15 @@ void FixedSizeAllocator::Init(const FixedSizeAllocatorInfo &info) {
 		auto allocation_size = info.allocation_sizes[i];
 
 		// create the FixedSizeBuffer
-		buffers[buffer_id] =
-		    make_uniq<FixedSizeBuffer>(block_manager, segment_count, allocation_size, buffer_block_pointer);
+		if (info.transient_block_handles) {
+			D_ASSERT(info.transient_block_handles->size() == info.buffer_ids.size());
+			// The storage information keeps its handle, so that a bind that fails after this point can be retried.
+			buffers[buffer_id] = make_uniq<FixedSizeBuffer>(block_manager, segment_count, allocation_size,
+			                                                (*info.transient_block_handles)[i]);
+		} else {
+			buffers[buffer_id] =
+			    make_uniq<FixedSizeBuffer>(block_manager, segment_count, allocation_size, buffer_block_pointer);
+		}
 		total_segment_count += segment_count;
 	}
 

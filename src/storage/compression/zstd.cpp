@@ -1,13 +1,16 @@
-#include "duckdb/storage/string_uncompressed.hpp"
-#include "duckdb/function/compression/compression.hpp"
-#include "duckdb/storage/table/column_data_checkpointer.hpp"
-#include "duckdb/storage/block_manager.hpp"
-#include "duckdb/main/config.hpp"
-#include "duckdb/main/settings.hpp"
 #include "duckdb/common/constants.hpp"
 #include "duckdb/common/allocator.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
+#include "duckdb/common/unordered_set.hpp"
+#include "duckdb/function/compression/compression.hpp"
+#include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/storage/table/column_data_checkpointer.hpp"
+#include "duckdb/storage/block_manager.hpp"
 #include "duckdb/storage/checkpoint/string_checkpoint_state.hpp"
+#include "duckdb/storage/compression/compression_segment_reader.hpp"
+#include "duckdb/storage/string_uncompressed.hpp"
+#include "duckdb/storage/table/data_table_info.hpp"
 
 #include "duckdb/storage/compression/zstd/zstd.hpp"
 #include "zstd.h"
@@ -37,9 +40,9 @@ static int32_t GetCompressionLevel() {
 	return duckdb_zstd::ZSTD_defaultCLevel();
 }
 
-static constexpr idx_t ZSTD_VECTOR_SIZE = STANDARD_VECTOR_SIZE > 2048 ? STANDARD_VECTOR_SIZE : 2048;
-
 namespace duckdb {
+
+static constexpr idx_t ZSTD_VECTOR_SIZE = STANDARD_VECTOR_SIZE > 2048 ? STANDARD_VECTOR_SIZE : 2048;
 
 static idx_t GetWritableSpace(const CompressionInfo &info) {
 	return info.GetBlockSize() - sizeof(block_id_t);
@@ -68,12 +71,12 @@ static idx_t GetVectorMetadataSize(idx_t vector_count) {
 
 struct ZSTDStorage {
 	static unique_ptr<AnalyzeState> StringInitAnalyze(ColumnData &col_data, PhysicalType type);
-	static bool StringAnalyze(AnalyzeState &state_p, Vector &input, idx_t count);
+	static bool StringAnalyze(AnalyzeState &state_p, const Vector &input);
 	static idx_t StringFinalAnalyze(AnalyzeState &state_p);
 
 	static unique_ptr<CompressionState> InitCompression(ColumnDataCheckpointData &checkpoint_data,
 	                                                    unique_ptr<AnalyzeState> analyze_state_p);
-	static void Compress(CompressionState &state_p, Vector &scan_vector, idx_t count);
+	static void Compress(CompressionState &state_p, const Vector &scan_vector);
 	static void FinalizeCompress(CompressionState &state_p);
 
 	static unique_ptr<SegmentScanState> StringInitScan(const QueryContext &context, ColumnSegment &segment);
@@ -102,7 +105,8 @@ struct ZSTDStorage {
 
 struct ZSTDAnalyzeState : public AnalyzeState {
 public:
-	ZSTDAnalyzeState(CompressionInfo &info, DBConfig &config) : AnalyzeState(info), config(config), context(nullptr) {
+	ZSTDAnalyzeState(BlockManager &block_manager, DBConfig &config)
+	    : AnalyzeState(block_manager), config(config), context(nullptr) {
 		context = duckdb_zstd::ZSTD_createCCtx();
 	}
 	~ZSTDAnalyzeState() override {
@@ -142,23 +146,23 @@ unique_ptr<AnalyzeState> ZSTDStorage::StringInitAnalyze(ColumnData &col_data, Ph
 		//! Can't use ZSTD in in-memory environment
 		return nullptr;
 	}
-	if (storage.GetStorageVersion() < 4) {
+	if (StorageManager::IsPriorToVersion(StorageVersion::V1_2_0, storage.GetStorageVersion())) {
 		// compatibility mode with old versions - disable zstd
 		return nullptr;
 	}
-	CompressionInfo info(col_data.GetBlockManager());
 	auto &data_table_info = col_data.info;
 	auto &attached_db = data_table_info.GetDB();
 	auto &config = DBConfig::Get(attached_db);
 
-	return make_uniq<ZSTDAnalyzeState>(info, config);
+	return make_uniq<ZSTDAnalyzeState>(col_data.GetBlockManager(), config);
 }
 
-bool ZSTDStorage::StringAnalyze(AnalyzeState &state_p, Vector &input, idx_t count) {
+bool ZSTDStorage::StringAnalyze(AnalyzeState &state_p, const Vector &input) {
 	auto &state = state_p.Cast<ZSTDAnalyzeState>();
 	UnifiedVectorFormat vdata;
-	input.ToUnifiedFormat(count, vdata);
+	input.ToUnifiedFormat(vdata);
 
+	const auto count = input.size();
 	auto data = UnifiedVectorFormat::GetData<string_t>(vdata);
 	for (idx_t i = 0; i < count; i++) {
 		auto idx = vdata.sel->get_index(i);
@@ -230,12 +234,12 @@ class ZSTDCompressionState : public CompressionState {
 public:
 	explicit ZSTDCompressionState(ColumnDataCheckpointData &checkpoint_data,
 	                              unique_ptr<ZSTDAnalyzeState> &&analyze_state_p)
-	    : CompressionState(analyze_state_p->info), analyze_state(std::move(analyze_state_p)),
-	      checkpoint_data(checkpoint_data),
+	    : CompressionState(checkpoint_data, CompressionType::COMPRESSION_ZSTD),
+	      analyze_state(std::move(analyze_state_p)),
 	      partial_block_manager(checkpoint_data.GetCheckpointState().GetPartialBlockManager()),
-	      function(checkpoint_data.GetCompressionFunction(CompressionType::COMPRESSION_ZSTD)),
-	      total_tuple_count(analyze_state->count), total_vector_count(GetVectorCount(total_tuple_count)),
-	      total_segment_count(analyze_state->segment_count), vectors_per_segment(analyze_state->vectors_per_segment) {
+	      stats_writer(checkpoint_data.GetType()), total_tuple_count(analyze_state->count),
+	      total_vector_count(GetVectorCount(total_tuple_count)), total_segment_count(analyze_state->segment_count),
+	      vectors_per_segment(analyze_state->vectors_per_segment) {
 		segment_count = 0;
 		vector_count = 0;
 		vector_state.tuple_count = 0;
@@ -276,7 +280,7 @@ public:
 
 		if (buffer_collection.CanFlush()) {
 			auto &buffer_state = buffer_collection.GetCurrentBufferState();
-			FlushPage(buffer_collection.BufferHandleMutable(), current_block_id);
+			FlushPage(buffer_collection.BufferHandleMutable(), current_block_id, buffer_state.offset);
 			buffer_state.flags.Clear();
 			buffer_state.full = false;
 			buffer_state.offset = 0;
@@ -297,7 +301,8 @@ public:
 			buffer_collection.SetCurrentBuffer(buffer.slot);
 			auto &buffer_handle = buffer_collection.BufferHandleMutable();
 			if (!buffer_handle.IsValid()) {
-				buffer_handle = buffer_manager.Allocate(MemoryTag::OVERFLOW_STRINGS, &block_manager);
+				buffer_handle = buffer_manager.Allocate(partial_block_manager.GetClientContext(),
+				                                        MemoryTag::OVERFLOW_STRINGS, &block_manager);
 			}
 			return;
 		}
@@ -434,7 +439,7 @@ public:
 
 	void AddString(const string_t &string) {
 		AddStringInternal(string);
-		UncompressedStringStorage::UpdateStringStats(buffer_collection.segment->stats, string);
+		stats_writer.Update(string);
 	}
 
 	void NewPage(bool additional_data_page = false) {
@@ -461,14 +466,18 @@ public:
 		return new_id;
 	}
 
-	void FlushPage(BufferHandle &buffer, block_id_t block_id) {
+	void FlushPage(BufferHandle &buffer, block_id_t block_id, idx_t used_size) {
 		if (block_id == INVALID_BLOCK) {
 			return;
 		}
 
+		auto &file_buffer = buffer.GetFileBuffer();
+		D_ASSERT(used_size <= file_buffer.Size());
+		memset(file_buffer.GetDataMutable() + used_size, 0, file_buffer.Size() - used_size);
+
 		// Write the current page to disk
 		auto &block_manager = partial_block_manager.GetBlockManager();
-		block_manager.Write(QueryContext(), buffer.GetFileBuffer(), block_id);
+		block_manager.Write(partial_block_manager.GetClientContext(), buffer.GetFileBuffer(), block_id);
 	}
 
 	void FlushVector() {
@@ -527,20 +536,19 @@ public:
 			return;
 		}
 		auto &buffer_handle = *buffer_handle_ptr;
-		FlushPage(buffer_handle, vector_state.starting_page);
+		FlushPage(buffer_handle, vector_state.starting_page, buffer_state.offset);
 		buffer_state.offset = 0;
 		buffer_state.full = false;
 	}
 
 	void CreateEmptySegment() {
-		auto &db = checkpoint_data.GetDatabase();
-		auto &type = checkpoint_data.GetType();
-		auto compressed_segment =
-		    ColumnSegment::CreateTransientSegment(db, function, type, info.GetBlockSize(), info.GetBlockManager());
+		auto compressed_segment = CreateNewSegment();
 		buffer_collection.segment = std::move(compressed_segment);
+		stats_writer.Clear();
 
 		auto &buffer_manager = BufferManager::GetBufferManager(checkpoint_data.GetDatabase());
-		buffer_collection.segment_handle = buffer_manager.Pin(buffer_collection.segment->block);
+		buffer_collection.segment_handle =
+		    buffer_manager.Pin(partial_block_manager.GetClientContext(), buffer_collection.segment->GetBlockHandle());
 	}
 
 	void FlushSegment() {
@@ -571,7 +579,7 @@ public:
 					throw InternalException("(ZSTDCompressionState::FlushSegment) Both extra pages were dirty (needed "
 					                        "to be flushed), this should be impossible");
 				}
-				FlushPage(buffer_handle, buffer_collection.block_id);
+				FlushPage(buffer_handle, buffer_collection.block_id, buffer_state.offset);
 				buffer_state.full = false;
 				buffer_state.offset = 0;
 				buffer_state.flags.Clear();
@@ -580,6 +588,7 @@ public:
 		}
 
 		auto &state = checkpoint_data.GetCheckpointState();
+		stats_writer.Merge(buffer_collection.segment->GetStatsMutable());
 		state.FlushSegment(std::move(buffer_collection.segment), std::move(buffer_collection.segment_handle),
 		                   segment_block_size);
 		segment_buffer_state.flags.Clear();
@@ -595,16 +604,15 @@ public:
 	}
 
 	void AddNull() {
-		buffer_collection.segment->stats.statistics.SetHasNullFast();
+		stats_writer.SetHasNull();
 		string_t empty(static_cast<uint32_t>(0));
 		AddStringInternal(empty);
 	}
 
 public:
 	unique_ptr<ZSTDAnalyzeState> analyze_state;
-	ColumnDataCheckpointData &checkpoint_data;
 	PartialBlockManager &partial_block_manager;
-	const CompressionFunction &function;
+	StatsWriter<string_t> stats_writer;
 
 	//! --- Analyzed Data ---
 	//! The amount of tuples we're writing
@@ -638,15 +646,15 @@ unique_ptr<CompressionState> ZSTDStorage::InitCompression(ColumnDataCheckpointDa
 	                                       unique_ptr_cast<AnalyzeState, ZSTDAnalyzeState>(std::move(analyze_state_p)));
 }
 
-void ZSTDStorage::Compress(CompressionState &state_p, Vector &input, idx_t count) {
+void ZSTDStorage::Compress(CompressionState &state_p, const Vector &input) {
 	auto &state = state_p.Cast<ZSTDCompressionState>();
 
 	// Get vector data
 	UnifiedVectorFormat vdata;
-	input.ToUnifiedFormat(count, vdata);
+	input.ToUnifiedFormat(vdata);
 	auto data = UnifiedVectorFormat::GetData<string_t>(vdata);
 
-	for (idx_t i = 0; i < count; i++) {
+	for (idx_t i = 0; i < input.size(); i++) {
 		auto idx = vdata.sel->get_index(i);
 		// Note: we treat nulls and empty strings the same
 		if (!vdata.validity.RowIsValid(idx)) {
@@ -660,6 +668,30 @@ void ZSTDStorage::Compress(CompressionState &state_p, Vector &input, idx_t count
 void ZSTDStorage::FinalizeCompress(CompressionState &state_p) {
 	auto &state = state_p.Cast<ZSTDCompressionState>();
 	state.Finalize();
+}
+
+[[noreturn]] static void ThrowZSTDPageTooSmall() {
+	throw DataCorruptionException("Corrupted ZSTD vector: no space for compressed data and the next page ID");
+}
+
+[[noreturn]] static void ThrowZSTDCompressedDataExhausted() {
+	throw DataCorruptionException("Corrupted ZSTD vector: compressed data ended before decompression finished");
+}
+
+[[noreturn]] static void ThrowZSTDPageCycle() {
+	throw DataCorruptionException("Corrupted ZSTD vector: cycle in overflow page chain");
+}
+
+[[noreturn]] static void ThrowZSTDFrameEndedEarly() {
+	throw DataCorruptionException("Corrupted ZSTD vector: frame ended before producing the requested bytes");
+}
+
+[[noreturn]] static void ThrowZSTDNoProgress() {
+	throw DataCorruptionException("Corrupted ZSTD vector: decompression made no progress");
+}
+
+[[noreturn]] static void ThrowZSTDDecompressionFailed(size_t error) {
+	throw DataCorruptionException("ZSTD Decompression failed: %s", duckdb_zstd::ZSTD_getErrorName(error));
 }
 
 struct ZSTDVectorScanMetadata {
@@ -677,7 +709,10 @@ struct ZSTDVectorScanMetadata {
 
 struct ZSTDVectorScanState {
 public:
-	ZSTDVectorScanState() {
+	ZSTDVectorScanState(const ZSTDVectorScanMetadata &metadata_p,
+	                    unsafe_array_ptr<const string_length_t> string_lengths_p,
+	                    const CompressionSegmentReader &reader_p)
+	    : metadata(metadata_p), string_lengths(string_lengths_p), reader(reader_p) {
 	}
 	ZSTDVectorScanState(ZSTDVectorScanState &&other) = default;
 	ZSTDVectorScanState(const ZSTDVectorScanState &other) = delete;
@@ -687,10 +722,12 @@ public:
 	ZSTDVectorScanMetadata metadata;
 	//! The (pinned) buffer handle(s) for this vectors data
 	vector<BufferHandle> buffer_handles;
-	//! The current pointer at which we're reading the vectors data
-	data_ptr_t current_buffer_ptr;
+	//! Blocks visited by this vector
+	unordered_set<block_id_t> visited_blocks;
 	//! The (uncompressed) string lengths for this vector
-	string_length_t *string_lengths;
+	unsafe_array_ptr<const string_length_t> string_lengths;
+	//! Reader for the current page.
+	CompressionSegmentReader reader;
 	//! The amount of values already consumed from the state
 	idx_t scanned_count = 0;
 	//! The amount of compressed data read
@@ -704,37 +741,28 @@ public:
 //===--------------------------------------------------------------------===//
 struct ZSTDScanState : public SegmentScanState {
 public:
-	explicit ZSTDScanState(ColumnSegment &segment)
+	//! ZSTD segment layout on disk.
+	struct SegmentLayout {
+		//! Vector metadata
+		unsafe_array_ptr<const page_id_t> page_ids;
+		unsafe_array_ptr<const page_offset_t> page_offsets;
+		unsafe_array_ptr<const uncompressed_size_t> uncompressed_sizes;
+		unsafe_array_ptr<const compressed_size_t> compressed_sizes;
+		//! String lengths and compressed strings.
+		CompressionSegmentReader data;
+		//! Offset of data from the start of the segment.
+		idx_t data_offset;
+	};
+
+	static SegmentLayout ReadLayout(const BufferHandle &handle, const ColumnSegment &segment);
+
+	explicit ZSTDScanState(const QueryContext &context, ColumnSegment &segment)
 	    : state(segment.GetSegmentState()->Cast<UncompressedStringSegmentState>()),
-	      block_manager(segment.block->GetBlockManager()), buffer_manager(BufferManager::GetBufferManager(segment.db)),
-	      segment_block_offset(segment.GetBlockOffset()), segment(segment) {
+	      block_manager(segment.GetBlockHandle()->GetBlockManager()),
+	      buffer_manager(BufferManager::GetBufferManager(segment.GetDatabase())), context(context),
+	      segment_handle(buffer_manager.Pin(context, segment.GetBlockHandle())),
+	      layout(ReadLayout(segment_handle, segment)), segment_count(segment.count.load()), segment(segment) {
 		decompression_context = duckdb_zstd::ZSTD_createDCtx();
-		segment_handle = buffer_manager.Pin(segment.block);
-
-		auto data = segment_handle.Ptr() + segment.GetBlockOffset();
-		idx_t offset = 0;
-
-		segment_count = segment.count.load();
-		idx_t amount_of_vectors = (segment_count / ZSTD_VECTOR_SIZE) + ((segment_count % ZSTD_VECTOR_SIZE) != 0);
-
-		// Set pointers to the Vector Metadata
-		offset = AlignValue<idx_t, sizeof(page_id_t)>(offset);
-		page_ids = reinterpret_cast<page_id_t *>(data + offset);
-		offset += (sizeof(page_id_t) * amount_of_vectors);
-
-		offset = AlignValue<idx_t, sizeof(page_offset_t)>(offset);
-		page_offsets = reinterpret_cast<page_offset_t *>(data + offset);
-		offset += (sizeof(page_offset_t) * amount_of_vectors);
-
-		offset = AlignValue<idx_t, sizeof(uncompressed_size_t)>(offset);
-		uncompressed_sizes = reinterpret_cast<uncompressed_size_t *>(data + offset);
-		offset += (sizeof(uncompressed_size_t) * amount_of_vectors);
-
-		offset = AlignValue<idx_t, sizeof(compressed_size_t)>(offset);
-		compressed_sizes = reinterpret_cast<compressed_size_t *>(data + offset);
-		offset += (sizeof(compressed_size_t) * amount_of_vectors);
-
-		scanned_count = 0;
 	}
 	~ZSTDScanState() override {
 		duckdb_zstd::ZSTD_freeDCtx(decompression_context);
@@ -748,14 +776,15 @@ public:
 	}
 
 	ZSTDVectorScanMetadata GetVectorMetadata(idx_t vector_idx) {
+		D_ASSERT(vector_idx < layout.page_ids.size());
 		idx_t previous_value_count = vector_idx * ZSTD_VECTOR_SIZE;
 		idx_t value_count = MinValue<idx_t>(segment_count - previous_value_count, ZSTD_VECTOR_SIZE);
 
 		return ZSTDVectorScanMetadata {/* vector_idx = */ vector_idx,
-		                               /* block_id = */ page_ids[vector_idx],
-		                               /* block_offset = */ page_offsets[vector_idx],
-		                               /* uncompressed_size = */ uncompressed_sizes[vector_idx],
-		                               /* compressed_size = */ compressed_sizes[vector_idx],
+		                               /* block_id = */ layout.page_ids[vector_idx],
+		                               /* block_offset = */ layout.page_offsets[vector_idx],
+		                               /* uncompressed_size = */ layout.uncompressed_sizes[vector_idx],
+		                               /* compressed_size = */ layout.compressed_sizes[vector_idx],
 		                               /* count = */ value_count};
 	}
 
@@ -783,47 +812,50 @@ public:
 		if (UseVectorStateCache(vector_idx, internal_offset)) {
 			return *current_vector;
 		}
-		current_vector = make_uniq<ZSTDVectorScanState>();
-		current_vector->metadata = GetVectorMetadata(vector_idx);
-		auto &metadata = current_vector->metadata;
-		auto &scan_state = *current_vector;
-		data_ptr_t handle_start;
-		idx_t ptr_offset = 0;
+		auto metadata = GetVectorMetadata(vector_idx);
+		BufferHandle data_handle;
+		auto reader = layout.data;
+		// The next page ID sits at the physical page end, which can exceed the recorded segment size.
+		idx_t page_end = segment.GetBlockSize() - segment.GetBlockOffset() - layout.data_offset;
 		if (metadata.block_id == INVALID_BLOCK) {
 			// Data lives on the segment's page
-			handle_start = segment_handle.Ptr();
-			ptr_offset += segment_block_offset;
+			reader.SetPosition(metadata.block_offset - layout.data_offset);
 		} else {
 			// Data lives on an extra page, have to load the block first
 			auto block = LoadPage(metadata.block_id);
-			auto data_handle = buffer_manager.Pin(block);
-			handle_start = data_handle.Ptr();
+			data_handle = buffer_manager.Pin(context, block);
+			reader = CompressionSegmentReader(data_handle.Ptr(), block->GetBlockSize(), "ZSTD overflow page");
+			reader.SetPosition(metadata.block_offset);
+			page_end = block->GetBlockSize();
+		}
+
+		reader.Align(sizeof(string_length_t));
+		auto string_lengths = reader.ReadArray<string_length_t>(metadata.count);
+
+		current_vector = make_uniq<ZSTDVectorScanState>(metadata, string_lengths, reader);
+		auto &scan_state = *current_vector;
+		const auto first_id = metadata.block_id == INVALID_BLOCK ? segment.GetBlockId() : metadata.block_id;
+		scan_state.visited_blocks.insert(first_id);
+		if (data_handle.IsValid()) {
 			scan_state.buffer_handles.push_back(std::move(data_handle));
 		}
 
-		ptr_offset += metadata.block_offset;
-		ptr_offset = AlignValue<idx_t, sizeof(string_length_t)>(ptr_offset);
-		scan_state.current_buffer_ptr = handle_start + ptr_offset;
-
-		auto vector_size = metadata.count;
-
-		auto string_lengths_size = (sizeof(string_length_t) * vector_size);
-		scan_state.string_lengths = reinterpret_cast<string_length_t *>(scan_state.current_buffer_ptr);
-		scan_state.current_buffer_ptr += string_lengths_size;
-
 		// Update the in_buffer to point to the start of the compressed data frame
-		idx_t current_offset = UnsafeNumericCast<idx_t>(scan_state.current_buffer_ptr - handle_start);
-		scan_state.in_buffer.src = scan_state.current_buffer_ptr;
-		scan_state.in_buffer.pos = 0;
-		if (scan_state.metadata.block_offset + string_lengths_size + scan_state.metadata.compressed_size >
-		    (segment.SegmentSize() - sizeof(block_id_t))) {
-			//! We know that the compressed size is too big to fit on the current page
-			scan_state.in_buffer.size =
-			    MinValue(metadata.compressed_size, block_manager.GetBlockSize() - sizeof(block_id_t) - current_offset);
+		if (metadata.block_id != INVALID_BLOCK || segment.GetBlockOffset() == 0) {
+			const auto page_remaining = page_end - scan_state.reader.Position();
+			// Exclude the next page ID so it isn't passed to the decompressor.
+			const auto data_remaining = page_remaining > sizeof(block_id_t) ? page_remaining - sizeof(block_id_t) : 0;
+			if (metadata.compressed_size > data_remaining && data_remaining == 0) {
+				ThrowZSTDPageTooSmall();
+			}
+			scan_state.in_buffer.size = MinValue(metadata.compressed_size, data_remaining);
 		} else {
-			scan_state.in_buffer.size =
-			    MinValue(metadata.compressed_size, block_manager.GetBlockSize() - current_offset);
+			// A packed primary segment cannot contain a vector that continues onto another block.
+			scan_state.in_buffer.size = MinValue(metadata.compressed_size, scan_state.reader.Remaining());
 		}
+		auto compressed_data = scan_state.reader.ReadBytes(scan_state.in_buffer.size);
+		scan_state.in_buffer.src = compressed_data.data();
+		scan_state.in_buffer.pos = 0;
 
 		// Initialize the context for streaming decompression
 		duckdb_zstd::ZSTD_DCtx_reset(decompression_context, duckdb_zstd::ZSTD_reset_session_only);
@@ -840,26 +872,30 @@ public:
 			throw InternalException(
 			    "(ZSTDScanState::LoadNextPageForVector) Trying to load the next page before consuming the current one");
 		}
+		if (scan_state.compressed_scan_count >= scan_state.metadata.compressed_size) {
+			ThrowZSTDCompressedDataExhausted();
+		}
 		// Read the next block id from the end of the page
-		auto base_ptr =
-		    reinterpret_cast<data_ptr_t>(const_cast<void *>(scan_state.in_buffer.src)); // NOLINT: const cast
-		auto next_id_ptr = base_ptr + scan_state.in_buffer.size;
-		block_id_t next_id = Load<block_id_t>(next_id_ptr);
+		const auto next_id = scan_state.reader.Read<block_id_t>();
+		// Check if we have a cycle
+		if (!scan_state.visited_blocks.insert(next_id).second) {
+			ThrowZSTDPageCycle();
+		}
 
 		// Load the next page
 		auto block = LoadPage(next_id);
-		auto handle = buffer_manager.Pin(block);
-		auto ptr = handle.Ptr();
+		auto handle = buffer_manager.Pin(context, block);
+		auto reader = CompressionSegmentReader(handle.Ptr(), block->GetBlockSize(), "ZSTD overflow page");
+		idx_t page_size = reader.Remaining() - sizeof(block_id_t);
+		idx_t remaining_compressed_data = scan_state.metadata.compressed_size - scan_state.compressed_scan_count;
+		auto compressed_data = reader.ReadBytes(MinValue<idx_t>(page_size, remaining_compressed_data));
 		scan_state.buffer_handles.push_back(std::move(handle));
-		scan_state.current_buffer_ptr = ptr;
+		scan_state.reader = reader;
 
 		// Update the in_buffer to point to the new page
-		scan_state.in_buffer.src = ptr;
+		scan_state.in_buffer.src = compressed_data.data();
 		scan_state.in_buffer.pos = 0;
-
-		idx_t page_size = segment.SegmentSize() - sizeof(block_id_t);
-		idx_t remaining_compressed_data = scan_state.metadata.compressed_size - scan_state.compressed_scan_count;
-		scan_state.in_buffer.size = MinValue<idx_t>(page_size, remaining_compressed_data);
+		scan_state.in_buffer.size = compressed_data.size();
 	}
 
 	void DecompressString(ZSTDVectorScanState &scan_state, data_ptr_t destination, idx_t uncompressed_length) {
@@ -876,38 +912,40 @@ public:
 
 		while (true) {
 			idx_t old_pos = in_buffer.pos;
+			idx_t old_output_pos = out_buffer.pos;
 			size_t res = duckdb_zstd::ZSTD_decompressStream(
 			    /* zds = */ decompression_context,
 			    /* output =*/&out_buffer,
 			    /* input =*/&in_buffer);
 			scan_state.compressed_scan_count += in_buffer.pos - old_pos;
 			if (duckdb_zstd::ZSTD_isError(res)) {
-				throw InvalidInputException("ZSTD Decompression failed: %s", duckdb_zstd::ZSTD_getErrorName(res));
+				ThrowZSTDDecompressionFailed(res);
 			}
 			if (out_buffer.pos == out_buffer.size) {
 				//! Done decompressing the relevant portion
 				break;
 			}
 			if (!res) {
-				D_ASSERT(out_buffer.pos == out_buffer.size);
-				D_ASSERT(in_buffer.pos == in_buffer.size);
-				break;
+				ThrowZSTDFrameEndedEarly();
 			}
-			D_ASSERT(in_buffer.pos == in_buffer.size);
-			// Did not fully decompress, it needs a new page to read from
-			LoadNextPageForVector(scan_state);
+			if (in_buffer.pos == in_buffer.size) {
+				// Did not fully decompress, it needs a new page to read from
+				LoadNextPageForVector(scan_state);
+			} else if (in_buffer.pos == old_pos && out_buffer.pos == old_output_pos) {
+				ThrowZSTDNoProgress();
+			}
 		}
 	}
 
 	void Skip(ZSTDVectorScanState &scan_state, idx_t count) {
-		if (!skip_buffer) {
+		if (!skip_buffer.IsSet()) {
 			skip_buffer = Allocator::DefaultAllocator().Allocate(duckdb_zstd::ZSTD_DStreamOutSize());
 		}
 
 		D_ASSERT(scan_state.scanned_count + count <= scan_state.metadata.count);
 
 		// Figure out how much we need to skip
-		string_length_t *string_lengths = &scan_state.string_lengths[scan_state.scanned_count];
+		auto string_lengths = scan_state.string_lengths.SubArray(scan_state.scanned_count, count);
 		idx_t uncompressed_length = 0;
 		for (idx_t i = 0; i < count; i++) {
 			uncompressed_length += string_lengths[i];
@@ -928,14 +966,14 @@ public:
 		D_ASSERT(scan_state.scanned_count + count <= scan_state.metadata.count);
 		D_ASSERT(result.GetType().InternalType() == PhysicalType::VARCHAR);
 
-		string_length_t *string_lengths = &scan_state.string_lengths[scan_state.scanned_count];
+		auto string_lengths = scan_state.string_lengths.SubArray(scan_state.scanned_count, count);
 		idx_t uncompressed_length = 0;
 		for (idx_t i = 0; i < count; i++) {
 			uncompressed_length += string_lengths[i];
 		}
-		auto &buffer = StringVector::GetStringBuffer(result);
-		auto uncompressed_data = buffer.AllocateShrinkableBuffer(uncompressed_length);
-		auto string_data = FlatVector::GetData<string_t>(result);
+		auto &allocator = StringVector::GetStringAllocator(result);
+		auto uncompressed_data = StringVector::AllocateShrinkableBuffer(allocator, uncompressed_length);
+		auto string_data = FlatVector::GetDataMutable<string_t>(result);
 
 		DecompressString(scan_state, uncompressed_data, uncompressed_length);
 
@@ -968,19 +1006,13 @@ public:
 	UncompressedStringSegmentState &state;
 	BlockManager &block_manager;
 	BufferManager &buffer_manager;
+	const QueryContext context;
 
 	duckdb_zstd::ZSTD_DCtx *decompression_context = nullptr;
 
-	idx_t segment_block_offset;
 	BufferHandle segment_handle;
 
-	//===--------------------------------------------------------------------===//
-	// Vector metadata
-	//===--------------------------------------------------------------------===//
-	page_id_t *page_ids;
-	page_offset_t *page_offsets;
-	uncompressed_size_t *uncompressed_sizes;
-	compressed_size_t *compressed_sizes;
+	SegmentLayout layout;
 
 	//! Cache of (the scan state of) the current vector being read
 	unique_ptr<ZSTDVectorScanState> current_vector;
@@ -995,8 +1027,29 @@ public:
 	AllocatedData skip_buffer;
 };
 
+ZSTDScanState::SegmentLayout ZSTDScanState::ReadLayout(const BufferHandle &handle, const ColumnSegment &segment) {
+	auto reader = CompressionSegmentReader::FromSegment(handle, segment, "ZSTD segment");
+	const auto vector_count = GetVectorCount(segment.count.load());
+
+	reader.Align(sizeof(page_id_t));
+	auto page_ids = reader.ReadArray<page_id_t>(vector_count);
+
+	reader.Align(sizeof(page_offset_t));
+	auto page_offsets = reader.ReadArray<page_offset_t>(vector_count);
+
+	reader.Align(sizeof(uncompressed_size_t));
+	auto uncompressed_sizes = reader.ReadArray<uncompressed_size_t>(vector_count);
+
+	reader.Align(sizeof(compressed_size_t));
+	auto compressed_sizes = reader.ReadArray<compressed_size_t>(vector_count);
+
+	auto data_offset = reader.Position();
+	auto data = reader.ReadSubReader(reader.Remaining(), "ZSTD segment data");
+	return {page_ids, page_offsets, uncompressed_sizes, compressed_sizes, data, data_offset};
+}
+
 unique_ptr<SegmentScanState> ZSTDStorage::StringInitScan(const QueryContext &context, ColumnSegment &segment) {
-	auto result = make_uniq<ZSTDScanState>(segment);
+	auto result = make_uniq<ZSTDScanState>(context, segment);
 	return std::move(result);
 }
 
@@ -1020,7 +1073,7 @@ void ZSTDStorage::StringScan(ColumnSegment &segment, ColumnScanState &state, idx
 //===--------------------------------------------------------------------===//
 void ZSTDStorage::StringFetchRow(ColumnSegment &segment, ColumnFetchState &state, row_t row_id, Vector &result,
                                  idx_t result_idx) {
-	ZSTDScanState scan_state(segment);
+	ZSTDScanState scan_state(state.context, segment);
 	scan_state.ScanPartial(UnsafeNumericCast<idx_t>(row_id), result, result_idx, 1);
 }
 
@@ -1033,18 +1086,18 @@ unique_ptr<CompressedSegmentState> ZSTDStorage::StringInitSegment(ColumnSegment 
 	auto result = make_uniq<UncompressedStringSegmentState>();
 	if (segment_state) {
 		auto &serialized_state = segment_state->Cast<SerializedStringSegmentState>();
-		result->on_disk_blocks = std::move(serialized_state.blocks);
+		result->InitializeOnDiskBlocks(std::move(serialized_state.blocks));
 	}
 	return std::move(result);
 }
 
 unique_ptr<ColumnSegmentState> ZSTDStorage::SerializeState(ColumnSegment &segment) {
 	auto &state = segment.GetSegmentState()->Cast<UncompressedStringSegmentState>();
-	if (state.on_disk_blocks.empty()) {
+	if (state.GetOnDiskBlocks().empty()) {
 		// no on-disk blocks - nothing to write
 		return nullptr;
 	}
-	return make_uniq<SerializedStringSegmentState>(state.on_disk_blocks);
+	return make_uniq<SerializedStringSegmentState>(state.GetOnDiskBlocks());
 }
 
 unique_ptr<ColumnSegmentState> ZSTDStorage::DeserializeState(Deserializer &deserializer) {
@@ -1055,7 +1108,7 @@ unique_ptr<ColumnSegmentState> ZSTDStorage::DeserializeState(Deserializer &deser
 
 void ZSTDStorage::VisitBlockIds(const ColumnSegment &segment, BlockIdVisitor &visitor) {
 	auto &state = segment.GetSegmentState()->Cast<UncompressedStringSegmentState>();
-	for (auto &block_id : state.on_disk_blocks) {
+	for (auto &block_id : state.GetOnDiskBlocks()) {
 		visitor.Visit(block_id);
 	}
 }
