@@ -112,19 +112,6 @@ jobs:
             fi
           fi
 
-      - name: Bundle NuGet ZIP
-        shell: bash
-        run: |
-          rm -f libduckdb-osx-universal.zip
-          zip -j libduckdb-osx-universal.zip build/release/src/libduckdb*.dylib src/include/duckdb*.h
-
-      - name: Upload NuGet ZIP
-        uses: actions/upload-artifact@v7
-        with:
-          path: libduckdb-osx-universal.zip
-          if-no-files-found: error
-          archive: false
-
       - name: Deploy
         shell: bash
         env:
@@ -136,7 +123,7 @@ jobs:
             build/release_arm64/libs \
             build/release_arm64/src \
             build/release_amd64/libs \
-            build/release_amd64/src \
+            build/release_amd64/src
           lipo -extract arm64 -output build/release_arm64/duckdb build/release/duckdb
           lipo -extract x86_64 -output build/release_amd64/duckdb build/release/duckdb
 
@@ -211,6 +198,19 @@ jobs:
           make static-libs-release-artifact ARTIFACT_SUFFIX=osx-arm64 STATIC_LIBRARIES="build/release_arm64/libs/*"
           make static-libs-release-artifact ARTIFACT_SUFFIX=osx-amd64 STATIC_LIBRARIES="build/release_amd64/libs/*"
 
+          for library in build/release/src/libduckdb*.dylib; do
+            lipo "$library" -verify_arch arm64
+            lipo "$library" -verify_arch x86_64
+          done
+          rm -f libduckdb-osx-universal.zip
+          zip -j libduckdb-osx-universal.zip build/release/src/libduckdb*.dylib src/include/duckdb*.h
+
+      - name: Upload NuGet ZIP
+        uses: actions/upload-artifact@v7
+        with:
+          path: libduckdb-osx-universal.zip
+          if-no-files-found: error
+          archive: false
 
       - uses: actions/upload-artifact@v7
         with:

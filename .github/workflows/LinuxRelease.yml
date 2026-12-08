@@ -144,7 +144,7 @@ jobs:
       with:
         path: libduckdb-linux-${{ matrix.config.arch }}.zip
         if-no-files-found: error
-        archive: true
+        archive: false
 
     # - name: Test
     #   shell: bash
