@@ -55,7 +55,7 @@ concurrency:
 
 env:
   GH_TOKEN: ${{ secrets.GH_TOKEN }}
-  DUCKDB_VERSION: ${{ inputs.duckdb_version }}
+  DUCKDB_VERSION: ${{ inputs.duckdb_version || inputs.override_git_describe || 'v2.0.1' }}
   DUCKDB_COMMIT: ${{ inputs.duckdb_commit }}
   # AZURE_CODESIGN_ENDPOINT: https://eus.codesigning.azure.net/
   # AZURE_CODESIGN_ACCOUNT: duckdb-signing-2
@@ -65,7 +65,7 @@ jobs:
  win-release-64:
     # Builds binaries for windows_amd64
     name: Windows (64 Bit)
-    runs-on: windows-latest
+    runs-on: 'windows-2022'
     env:
       GEN: ninja
       CC: clang-cl

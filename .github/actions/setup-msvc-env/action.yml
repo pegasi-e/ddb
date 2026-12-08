@@ -21,10 +21,12 @@ runs:
         if (!(Test-Path $vswhere)) {
           throw "vswhere not found at $vswhere"
         }
-        $installationPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        # //begin Anybase changes
+        $installationPath = & $vswhere -latest -version '[17.0,18.0)' -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
         if (-not $installationPath) {
-          throw "Visual Studio with VC tools not found"
+          throw "Visual Studio 2022 with VC tools not found"
         }
+        # //end Anybase changes
         $vsDevCmd = Join-Path $installationPath 'Common7\Tools\VsDevCmd.bat'
         if (!(Test-Path $vsDevCmd)) {
           throw "VsDevCmd.bat not found at $vsDevCmd"
