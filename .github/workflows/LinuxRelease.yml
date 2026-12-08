@@ -1,24 +1,21 @@
 name: LinuxRelease
 on:
-  workflow_call:
-    inputs:
-      override_git_describe:
-        type: string
-      git_ref:
-        type: string
-      skip_tests:
-        type: string
   workflow_dispatch:
     inputs:
-      override_git_describe:
-        description: 'Version tag to override git describe'
+      duckdb_version:
         type: string
-      git_ref:
-        description: 'Git ref'
+      duckdb_commit:
         type: string
       skip_tests:
-        description: 'Pass "true" to skip tests'
+        type: boolean
+        default: false
+      run_all:
+        type: boolean
+        default: true
+      extension_exclude_archs:
+        description: 'Extra extension archs to skip, separated by ";" (e.g. windows_amd64)'
         type: string
+        default: ''
   push:
     branches-ignore:
       - 'main'
@@ -51,21 +48,11 @@ concurrency:
 
 env:
   GH_TOKEN: ${{ secrets.GH_TOKEN }}
-  OVERRIDE_GIT_DESCRIBE: ${{ inputs.override_git_describe }}
+  DUCKDB_VERSION: ${{ inputs.duckdb_version }}
+  DUCKDB_COMMIT: ${{ inputs.duckdb_commit }}
 
 jobs:
- check-draft:
-    # We run all other jobs on PRs only if they are not draft PR
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Preliminary checks on CI
-        run: echo "Event name is ${{ github.event_name }}"
-
- linux-release-cli:
-    needs:
-      - check-draft
-
+ linux-release:
     strategy:
       fail-fast: false
       matrix:
@@ -75,65 +62,75 @@ jobs:
     runs-on: ${{ matrix.config.runner }}
 
     steps:
-    - uses: actions/checkout@v3
+    - uses: actions/checkout@v6
       with:
         fetch-depth: 0
         ref: ${{ inputs.git_ref }}
+
+    - uses: ./.github/actions/ccache-action
+      if: ${{ matrix.config.use_ccache }}
+      with:
+        key: ${{ matrix.config.ccache_key }}
+        save: ${{ fromJson(needs.prepare.outputs.save_cache) }}
 
     - name: Install pytest
       run: |
         python3 -m pip install pytest
 
+    # - name: Build
+    #   shell: bash
+    #   run: |
+    #     export PWD=`pwd`
+    #     docker run                                                             \
+    #     -v$PWD:$PWD                                                            \
+    #     -e CMAKE_BUILD_PARALLEL_LEVEL=2                                        \
+    #     -e OVERRIDE_GIT_DESCRIBE=$OVERRIDE_GIT_DESCRIBE                        \
+    #     -e EXTENSION_CONFIGS="$PWD/.github/config/bundled_extensions.cmake"    \
+    #     -e ENABLE_EXTENSION_AUTOLOADING=1                                      \
+    #     -e ENABLE_EXTENSION_AUTOINSTALL=1                                      \
+    #     -e BUILD_BENCHMARK=1                                                   \
+    #     -e FORCE_WARN_UNUSED=1                                                 \
+    #     quay.io/pypa/manylinux_2_28_${{ matrix.config.image }}                  \
+    #     bash -c "
+    #       set -e
+    #       yum install -y perl-IPC-Cmd gcc-toolset-12 gcc-toolset-12-gcc-c++
+        
+    #       source /opt/rh/gcc-toolset-12/enable
+    #       export CC=gcc
+    #       export CXX=g++
+
+    #       git config --global --add safe.directory $PWD
+    #       make -C $PWD
+    #     "
+
     - name: Build
       shell: bash
+      env:
+        DUCKDB_CAPABILITIES: 'httplib loadable_extensions'
+        BUILD_BENCHMARK: 1
+        FORCE_WARN_UNUSED: 1
+        BUILD_JEMALLOC: 1
+        ENABLE_EXTENSION_AUTOLOADING: 1
+        ENABLE_EXTENSION_AUTOINSTALL: 1
       run: |
         export PWD=`pwd`
-        docker run                                                             \
-        -v$PWD:$PWD                                                            \
-        -e CMAKE_BUILD_PARALLEL_LEVEL=2                                        \
-        -e OVERRIDE_GIT_DESCRIBE=$OVERRIDE_GIT_DESCRIBE                        \
-        -e EXTENSION_CONFIGS="$PWD/.github/config/bundled_extensions.cmake"    \
-        -e ENABLE_EXTENSION_AUTOLOADING=1                                      \
-        -e ENABLE_EXTENSION_AUTOINSTALL=1                                      \
-        -e BUILD_BENCHMARK=1                                                   \
-        -e FORCE_WARN_UNUSED=1                                                 \
-        quay.io/pypa/manylinux_2_28_${{ matrix.config.image }}                  \
-        bash -c "
-          set -e
-          yum install -y perl-IPC-Cmd gcc-toolset-12 gcc-toolset-12-gcc-c++
-        
-          source /opt/rh/gcc-toolset-12/enable
-          export CC=gcc
-          export CXX=g++
+        EXTENSION_CONFIGS="$PWD/.github/config/bundled_extensions.cmake" 
+        env
+        python3 scripts/ci/retry.py -- make release
 
-          git config --global --add safe.directory $PWD
-          make -C $PWD
-        "
+    - name: Bundle
+      shell: bash
+      run: |
+        make release-artifact RELEASE_ARTIFACT_TARBALL=build/${{ matrix.config.build_artifact }}.tar.gz
 
     - name: Print platform
       shell: bash
       run: ./build/release/duckdb -c "PRAGMA platform;"
 
-    - name: Deploy
-      shell: bash
-      env:
-        AWS_ENDPOINT_URL: ${{ secrets.S3_DUCKDB_STAGING_ENDPOINT }}
-        AWS_ACCESS_KEY_ID: ${{ secrets.S3_DUCKDB_STAGING_ID }}
-        AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_DUCKDB_STAGING_KEY }}
-      run: |
-        python3 scripts/amalgamation.py
-        zip -j duckdb_cli-linux-${{ matrix.config.arch }}.zip build/release/duckdb
-        gzip -9 -k -n -c build/release/duckdb > duckdb_cli-linux-${{ matrix.config.arch }}.gz
-        zip -j libduckdb-linux-${{ matrix.config.arch }}.zip build/release/src/libduckdb*.* src/amalgamation/duckdb.hpp src/include/duckdb.h
-        ./scripts/upload-assets-to-staging.sh github_release libduckdb-linux-${{ matrix.config.arch }}.zip duckdb_cli-linux-${{ matrix.config.arch }}.zip duckdb_cli-linux-${{ matrix.config.arch }}.gz
-
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
-        name: duckdb-binaries-linux-${{ matrix.config.arch }}
         path: |
-          libduckdb-linux-${{ matrix.config.arch }}.zip
-          duckdb_cli-linux-${{ matrix.config.arch }}.zip
-          duckdb_cli-linux-${{ matrix.config.arch }}.gz
+          build/${{ matrix.config.build_artifact }}.tar.gz
 
     # - name: Test
     #   shell: bash

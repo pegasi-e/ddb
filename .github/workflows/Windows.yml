@@ -2,13 +2,15 @@ name: Windows
 on:
   workflow_call:
     inputs:
-      override_git_describe:
+      duckdb_version:
         type: string
-      git_ref:
+      duckdb_commit:
         type: string
       skip_tests:
-        type: string
+        type: boolean
       run_all:
+        type: boolean
+      runners:
         type: string
   workflow_dispatch:
     inputs:
@@ -53,47 +55,53 @@ concurrency:
 
 env:
   GH_TOKEN: ${{ secrets.GH_TOKEN }}
-  OVERRIDE_GIT_DESCRIBE: ${{ inputs.override_git_describe }}
+  DUCKDB_VERSION: ${{ inputs.duckdb_version }}
+  DUCKDB_COMMIT: ${{ inputs.duckdb_commit }}
   # AZURE_CODESIGN_ENDPOINT: https://eus.codesigning.azure.net/
   # AZURE_CODESIGN_ACCOUNT: duckdb-signing-2
   # AZURE_CODESIGN_PROFILE: duckdb-certificate-profile
 
 jobs:
- check-draft:
-    # We run all other jobs on PRs only if they are not draft PR
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Preliminary checks on CI
-        run: echo "Event name is ${{ github.event_name }}"
-
  win-release-64:
     # Builds binaries for windows_amd64
     name: Windows (64 Bit)
     needs: check-draft
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON(inputs.runners).windows_2022_x64 || 'windows-2022' }}
+    env:
+      GEN: ninja
+      CC: clang-cl
+      CXX: clang-cl
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
       with:
         fetch-depth: 0
-        ref: ${{ inputs.git_ref }}
+        ref: ${{ inputs.duckdb_commit }}
 
-    - uses: actions/setup-python@v5
+    - uses: actions/setup-python@v6
       with:
         python-version: '3.12'
 
-    - name: Setup Ccache
-      uses: hendrikmuhs/ccache-action@main
-      with:
-        key: ${{ github.job }}
-        save: ${{ github.ref == 'refs/heads/main' || github.repository != 'duckdb/duckdb' }}
+    - uses: ./.github/actions/ccache-action
+    - name: Set up MSVC environment (x64)
+        uses: ./.github/actions/setup-msvc-env
 
     - name: Build
       shell: bash
       run: |
-        python scripts/windows_ci.py
-        cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_GENERATOR_PLATFORM=x64 -DENABLE_EXTENSION_AUTOLOADING=1 -DENABLE_EXTENSION_AUTOINSTALL=1 -DDUCKDB_EXTENSION_CONFIGS="${GITHUB_WORKSPACE}/.github/config/bundled_extensions.cmake" -DDISABLE_UNITY=1 -DOVERRIDE_GIT_DESCRIBE="$OVERRIDE_GIT_DESCRIBE"
-        cmake --build . --config Release --parallel
+        clang-cl --version
+        python scripts/ci/retry.py -- python scripts/windows_ci.py
+        python scripts/ci/retry.py -- make windows_release
+
+    - name: Verify architecture flags
+      shell: pwsh
+      run: |
+        $commands = Get-Content compile_commands.json -Raw
+        if (!$commands.Contains('clang-cl')) {
+          throw 'Windows amd64 Release compile commands are not using clang-cl'
+        }
+        if (!$commands.Contains('-march=haswell') -or !$commands.Contains('-mtune=generic')) {
+          throw 'Windows amd64 Release compile commands are missing the CLI architecture flags'
+        }        
 
     - name: Set DUCKDB_INSTALL_LIB for ADBC tests
       shell: pwsh
@@ -147,26 +155,27 @@ jobs:
     - name: Deploy
       shell: bash
       env:
+        AWS_ENDPOINT_URL: ${{ secrets.S3_DUCKDB_STAGING_ENDPOINT }}
         AWS_ACCESS_KEY_ID: ${{ secrets.S3_DUCKDB_STAGING_ID }}
         AWS_SECRET_ACCESS_KEY: ${{ secrets.S3_DUCKDB_STAGING_KEY }}
       run: |
-        python scripts/amalgamation.py
-        /c/msys64/usr/bin/bash.exe -lc "pacman -Sy --noconfirm zip"
-        /c/msys64/usr/bin/zip.exe -j duckdb_cli-windows-amd64.zip Release/duckdb.exe
-        /c/msys64/usr/bin/zip.exe -j libduckdb-windows-amd64.zip src/Release/duckdb.dll src/Release/duckdb.lib src/amalgamation/duckdb.hpp src/include/duckdb.h
-        ./scripts/upload-assets-to-staging.sh github_release libduckdb-windows-amd64.zip duckdb_cli-windows-amd64.zip
+        make cli-release-artifact ARTIFACT_SUFFIX=windows-amd64 CLI_BINARY=duckdb.exe
+        make cli-zip-release-artifact ARTIFACT_SUFFIX=windows-amd64 CLI_BINARY=duckdb.exe
+        make shared-libs-release-artifact ARTIFACT_SUFFIX=windows-amd64 SHARED_LIBRARIES="src/duckdb.dll src/duckdb.lib"
+        make static-libs-release-artifact ARTIFACT_SUFFIX=windows-amd64 STATIC_LIBRARIES="src/duckdb_static.lib src/duckdb_shell.lib src/main/http/duckdb_httplib.lib src/main/extension/duckdb_loadable_extensions.lib extension/*/*_extension.lib"
+        ./scripts/upload-assets-to-staging.sh github_release duckdb-cli-windows-amd64.tar.gz duckdb-cli-windows-amd64.zip duckdb-shared-libs-windows-amd64.tar.gz duckdb-static-libs-windows-amd64.tar.gz
 
-    - uses: actions/upload-artifact@v4
+    - uses: actions/upload-artifact@v7
       with:
         name: duckdb-binaries-windows-amd64
         path: |
-          libduckdb-windows-amd64.zip
-          duckdb_cli-windows-amd64.zip
+          duckdb-static-libs-windows-amd64.tar.gz
+          duckdb-cli-windows-amd64.tar.gz
 
-    - uses: ilammy/msvc-dev-cmd@v1
-    - name: Duckdb.dll export symbols with C++ on Windows
-      shell: bash
-      run: cl -I src/include examples/embedded-c++-windows/cppintegration.cpp -link src/Release/duckdb.lib
+    # - uses: ilammy/msvc-dev-cmd@v1
+    # - name: Duckdb.dll export symbols with C++ on Windows
+    #   shell: bash
+    #   run: cl -I src/include examples/embedded-c++-windows/cppintegration.cpp -link src/Release/duckdb.lib
 
 #  win-release-32:
 #     name: Windows (32 Bit)
