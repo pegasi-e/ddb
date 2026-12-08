@@ -65,7 +65,6 @@ jobs:
  win-release-64:
     # Builds binaries for windows_amd64
     name: Windows (64 Bit)
-    needs: check-draft
     runs-on: ${{ fromJSON(inputs.runners).windows_2022_x64 || 'windows-2022' }}
     env:
       GEN: ninja
@@ -83,7 +82,7 @@ jobs:
 
     - uses: ./.github/actions/ccache-action
     - name: Set up MSVC environment (x64)
-        uses: ./.github/actions/setup-msvc-env
+      uses: ./.github/actions/setup-msvc-env
 
     - name: Build
       shell: bash
@@ -151,6 +150,19 @@ jobs:
     #     file-digest:                  SHA256
     #     timestamp-rfc3161:            http://timestamp.acs.microsoft.com
     #     timestamp-digest:             SHA256
+
+    - name: Bundle NuGet ZIP
+      shell: pwsh
+      run: |
+        $files = @('src/duckdb.dll', 'src/duckdb.lib') + @(Get-ChildItem 'src/include/duckdb*.h' | ForEach-Object { $_.FullName })
+        Compress-Archive -Path $files -DestinationPath libduckdb-windows-amd64.zip -Force
+
+    - name: Upload NuGet ZIP
+      uses: actions/upload-artifact@v7
+      with:
+        path: libduckdb-windows-amd64.zip
+        if-no-files-found: error
+        archive: false
 
     - name: Deploy
       shell: bash
