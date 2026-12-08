@@ -65,7 +65,7 @@ jobs:
  win-release-64:
     # Builds binaries for windows_amd64
     name: Windows (64 Bit)
-    runs-on: ${{ fromJSON(inputs.runners).windows_2022_x64 || 'windows-2022' }}
+    runs-on: windows-latest
     env:
       GEN: ninja
       CC: clang-cl
