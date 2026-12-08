@@ -121,16 +121,30 @@ jobs:
     - name: Bundle
       shell: bash
       run: |
-        make release-artifact RELEASE_ARTIFACT_TARBALL=build/${{ matrix.config.build_artifact }}.tar.gz
+        make shared-libs-release-artifact \
+          ARTIFACT_SUFFIX=linux-${{ matrix.config.arch }} \
+          SHARED_LIBRARIES="build/release/src/libduckdb.so*"
+        archive="libduckdb-linux-${{ matrix.config.arch }}.zip"
+        rm -f "$archive"
+        zip -j "$archive" build/release/src/libduckdb.so src/include/duckdb*.h
 
     - name: Print platform
       shell: bash
       run: ./build/release/duckdb -c "PRAGMA platform;"
 
-    - uses: actions/upload-artifact@v7
+    - name: Upload shared library archive
+      uses: actions/upload-artifact@v7
       with:
-        path: |
-          build/${{ matrix.config.build_artifact }}.tar.gz
+        path: duckdb-shared-libs-linux-${{ matrix.config.arch }}.tar.gz
+        if-no-files-found: error
+        archive: false
+
+    - name: Upload NuGet ZIP
+      uses: actions/upload-artifact@v7
+      with:
+        path: libduckdb-linux-${{ matrix.config.arch }}.zip
+        if-no-files-found: error
+        archive: true
 
     # - name: Test
     #   shell: bash
