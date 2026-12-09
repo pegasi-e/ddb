@@ -69,6 +69,10 @@ public:
 	//end Anybase changes
 	void ResetActiveCheckpoint();
 	//begin Anybase changes
+	bool CheckpointDiagnosticsEnabled() const {
+		return checkpoint_diagnostics_enabled;
+	}
+	string GetCheckpointDiagnostics();
 	CommitHLC GetCommitHLC();
 	CommitHLC GetCheckpointHLC();
 	void RestoreCommitHLC(CommitHLC hlc);
@@ -160,6 +164,12 @@ private:
 	//! The lock used for transaction operations
 	mutex transaction_lock;
 	//begin Anybase changes
+	bool checkpoint_diagnostics_enabled = false;
+	atomic<idx_t> forced_checkpoint_waiters {0};
+	string last_write_checkpoint_decision;
+	transaction_t last_write_checkpoint_transaction = 0;
+	bool last_write_checkpoint_allowed = false;
+	string last_cleanup_error; // protected by cleanup_queue_lock
 	CommitVersionManager commit_version_manager;
 	CommitHLC checkpoint_hlc;
 	//end Anybase changes

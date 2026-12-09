@@ -619,4 +619,39 @@ duckdb_state duckdb_get_commit_hlc(duckdb_connection connection, int64_t *out_ti
 		return DuckDBError;
 	}
 }
+duckdb_state duckdb_get_checkpoint_diagnostics(duckdb_database database, const char *database_name, char **out_json,
+                                               char **out_error) {
+	if (out_json) {
+		*out_json = nullptr;
+	}
+	if (out_error) {
+		*out_error = nullptr;
+	}
+	try {
+		if (!database || !out_json) {
+			throw duckdb::InvalidInputException("database and out_json cannot be nullptr");
+		}
+		auto &instance = *reinterpret_cast<duckdb::DatabaseWrapper *>(database)->database->instance;
+		auto &manager = duckdb::DatabaseManager::Get(instance);
+		auto db = manager.GetDatabase(database_name ? duckdb::Identifier(database_name) : manager.GetDefaultDatabase());
+		if (!db || !db->GetTransactionManager().IsDuckTransactionManager()) {
+			throw duckdb::InvalidInputException("Checkpoint diagnostics require an attached DuckDB database");
+		}
+		auto result = duckdb::DuckTransactionManager::Get(*db).GetCheckpointDiagnostics();
+		*out_json = strdup(result.c_str());
+		if (!*out_json) {
+			throw std::bad_alloc();
+		}
+		return DuckDBSuccess;
+	} catch (std::exception &ex) {
+		if (out_error) {
+			*out_error = strdup(ex.what());
+		}
+	} catch (...) {
+		if (out_error) {
+			*out_error = strdup("Unknown checkpoint diagnostic error");
+		}
+	}
+	return DuckDBError;
+}
 //end Anybase changes

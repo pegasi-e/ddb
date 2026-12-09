@@ -10556,6 +10556,30 @@ typedef void (*duckdb_change_data_capture_callback_t)(cdc_event_type type, const
                                                       const char **column_names, idx_t *column_versions,
                                                       duckdb_data_chunk values, duckdb_data_chunk previous_values);
 
+/*!
+Returns a JSON snapshot of WAL, checkpoint locks, automatic checkpoint decisions, and transactions.
+Requires anybase_checkpoint_diagnostics=true in the database open configuration (default false).
+Tracking is disabled otherwise, and this function returns DuckDBError with an explanatory out_error.
+The option cannot be changed on an already open instance.
+Does not start a transaction or acquire the checkpoint/start-transaction locks, so it can diagnose
+another connection waiting in FORCE CHECKPOINT. Briefly acquires transaction bookkeeping locks;
+it can wait for an ongoing commit. Values from separate subsystems are sampled, not globally atomic.
+Transaction ages use a monotonic clock. Transaction/query IDs are internal counters, not timestamps.
+A retained committed transaction can hold a checkpoint lock until an older reader releases its snapshot.
+The last write decision describes checkpoint eligibility, not successful checkpoint completion.
+The first pending cleanup batch is listed; pending_cleanup_batches counts all queued batches.
+The database handle must remain open throughout the call. Use database_name for an attached database,
+or NULL for the instance default database. This call may run alongside queries on other threads.
+
+* @param database The database instance to inspect.
+* @param database_name Optional attached database name.
+* @param out_json Required output; free the returned UTF-8 JSON with duckdb_free.
+* @param out_error Optional error output; free it with duckdb_free. NULL on success.
+* @return DuckDBSuccess on success or DuckDBError on failure. out_json is NULL on failure.
+*/
+DUCKDB_C_API duckdb_state duckdb_get_checkpoint_diagnostics(duckdb_database database, const char *database_name,
+                                                          char **out_json, char **out_error);
+
 DUCKDB_C_API void duckdb_set_cdc_callback(duckdb_database db, duckdb_change_data_capture_callback_t function);
 
 //end Anybase changes

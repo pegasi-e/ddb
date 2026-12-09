@@ -107,6 +107,14 @@ StorageLockKey::~StorageLockKey() {
 
 StorageLock::StorageLock() : internals(make_shared_ptr<StorageLockInternals>()) {
 }
+//begin Anybase changes
+void StorageLock::GetDiagnosticState(idx_t &readers, bool &writer) {
+	lock_guard<mutex> guard(internals->state_lock);
+	readers = internals->read_count;
+	writer = internals->writer_active;
+}
+//end Anybase changes
+
 StorageLock::~StorageLock() {
 }
 

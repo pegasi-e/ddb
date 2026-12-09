@@ -2062,4 +2062,21 @@ void TableFunctionIdentifierConversionSetting::OnSet(SettingCallbackInfo &info, 
 	}
 	EnumUtil::FromString<TableFunctionIdentifierConversion>(StringValue::Get(input));
 }
+//begin Anybase changes
+void AnybaseCheckpointDiagnosticsSetting::SetGlobal(DatabaseInstance *db, DBConfig &config, const Value &input) {
+	if (db) {
+		throw InvalidInputException("anybase_checkpoint_diagnostics must be set when opening the database");
+	}
+	config.options.anybase_checkpoint_diagnostics = input.GetValue<bool>();
+}
+
+void AnybaseCheckpointDiagnosticsSetting::ResetGlobal(DatabaseInstance *db, DBConfig &config) {
+	SetGlobal(db, config, Value::BOOLEAN(false));
+}
+
+Value AnybaseCheckpointDiagnosticsSetting::GetSetting(const ClientContext &context) {
+	return Value::BOOLEAN(DBConfig::GetConfig(context).options.anybase_checkpoint_diagnostics);
+}
+//end Anybase changes
+
 } // namespace duckdb

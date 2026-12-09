@@ -43,6 +43,11 @@ DuckTransaction::DuckTransaction(DuckTransactionManager &manager, ClientContext 
     : Transaction(manager, context_p), start_time(start_time), view(view_p), commit_id(0),
       catalog_version(catalog_version_p), awaiting_cleanup(false), undo_buffer(*this, context_p),
       storage(make_uniq<LocalStorage>(context_p, *this)) {
+	//begin Anybase changes
+	if (manager.CheckpointDiagnosticsEnabled()) {
+		diagnostics = make_uniq<AnybaseTransactionDiagnostics>(context_p.GetConnectionId());
+	}
+	//end Anybase changes
 	D_ASSERT(IsCommitted(start_time) && !IsCommitted(view.transaction_id));
 }
 
@@ -356,6 +361,15 @@ void DuckTransaction::Cleanup(VisibilityBound lowest_visibility_bound) {
 	undo_buffer.Cleanup(lowest_visibility_bound);
 }
 
+//begin Anybase changes
+void DuckTransaction::SetReadWrite() {
+	Transaction::SetReadWrite();
+	if (diagnostics) {
+		diagnostics->read_only = false;
+	}
+}
+//end Anybase changes
+
 void DuckTransaction::SetModifications(DatabaseModificationType type) {
 	if (!checkpoint_lock) {
 		bool require_write_lock = false;
@@ -369,6 +383,11 @@ void DuckTransaction::SetModifications(DatabaseModificationType type) {
 		if (require_write_lock) {
 			// obtain a shared checkpoint lock to prevent concurrent checkpoints while this transaction is running
 			checkpoint_lock = GetTransactionManager().SharedCheckpointLock();
+			//begin Anybase changes
+			if (diagnostics) {
+				diagnostics->checkpoint_lock = true;
+			}
+			//end Anybase changes
 		}
 	}
 	if (!vacuum_lock) {
@@ -378,6 +397,11 @@ void DuckTransaction::SetModifications(DatabaseModificationType type) {
 
 		if (require_vacuum_lock) {
 			vacuum_lock = GetTransactionManager().SharedVacuumLock();
+			//begin Anybase changes
+			if (diagnostics) {
+				diagnostics->vacuum_lock = true;
+			}
+			//end Anybase changes
 		}
 	}
 }

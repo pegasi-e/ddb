@@ -91,6 +91,9 @@ struct DBConfigOptions {
 	unordered_map<string, Value> main_database_options;
 	//! Checkpoint when WAL reaches this size (default: 16MiB)
 	idx_t checkpoint_wal_size = 1 << 24;
+	//begin Anybase changes
+	bool anybase_checkpoint_diagnostics = false;
+	//end Anybase changes
 	//! Whether extensions should be loaded on start-up
 	bool load_extensions = true;
 	//! Where automatic installs go when neither autoinstall_extension_repository nor custom_extension_repository is

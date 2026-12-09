@@ -1,5 +1,6 @@
 //begin Anybase changes
 #include "capi_tester.hpp"
+#include "duckdb/common/json_document.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
 #include "duckdb/common/vector/vector_iterator.hpp"
@@ -5931,6 +5932,219 @@ TEST_CASE("A modern WAL header overrides legacy catalog metadata semantics", "[a
 		auto result = con.Query("SELECT count(*) FROM legacy.payload");
 		REQUIRE_NO_FAIL(*result);
 		CHECK_COLUMN(result, 0, {2});
+	}
+	DeleteDatabase(path);
+}
+static void OpenCheckpointDiagnosticDatabase(CAPITester &tester, const char *path, bool enabled = true) {
+	duckdb_config config = nullptr;
+	REQUIRE(duckdb_create_config(&config) == DuckDBSuccess);
+	REQUIRE(duckdb_set_config(config, "anybase_checkpoint_diagnostics", enabled ? "true" : "false") == DuckDBSuccess);
+	auto status = duckdb_open_ext(path, &tester.database, config, nullptr);
+	duckdb_destroy_config(&config);
+	REQUIRE(status == DuckDBSuccess);
+	REQUIRE(duckdb_connect(tester.database, &tester.connection) == DuckDBSuccess);
+}
+
+TEST_CASE("Checkpoint diagnostics are opt-in at database open", "[capi][checkpoint_diagnostics]") {
+	CAPITester tester;
+	SECTION("Default configuration") {
+		REQUIRE(tester.OpenDatabase(nullptr));
+	}
+	SECTION("Explicitly disabled") {
+		OpenCheckpointDiagnosticDatabase(tester, nullptr, false);
+	}
+	REQUIRE_FALSE(tester.Query("SELECT current_setting('anybase_checkpoint_diagnostics')")->Fetch<bool>(0, 0));
+	REQUIRE(tester.Query("SET GLOBAL anybase_checkpoint_diagnostics = true")->HasError());
+	REQUIRE(tester.Query("RESET anybase_checkpoint_diagnostics")->HasError());
+	char *json = nullptr;
+	char *error = nullptr;
+	REQUIRE(duckdb_get_checkpoint_diagnostics(tester.database, nullptr, &json, &error) == DuckDBError);
+	REQUIRE(json == nullptr);
+	REQUIRE(error);
+	string message(error);
+	duckdb_free(error);
+	REQUIRE(message.find("anybase_checkpoint_diagnostics=true") != string::npos);
+	REQUIRE_NO_FAIL(tester.Query("CREATE TABLE diagnostic_disabled(i INTEGER)"));
+	REQUIRE_NO_FAIL(tester.Query("INSERT INTO diagnostic_disabled VALUES (0)"));
+	REQUIRE_NO_FAIL(tester.Query("BEGIN"));
+	REQUIRE_NO_FAIL(tester.Query("UPDATE diagnostic_disabled SET i = 1"));
+	auto &context = *reinterpret_cast<Connection *>(tester.connection)->context;
+	auto database = DatabaseManager::Get(context).GetDatabase(DatabaseManager::GetDefaultDatabase(context));
+	auto &transaction = DuckTransaction::Get(context, *database);
+	REQUIRE_FALSE(transaction.diagnostics);
+	REQUIRE_FALSE(transaction.GetTransactionManager().CheckpointDiagnosticsEnabled());
+	REQUIRE_NO_FAIL(tester.Query("COMMIT"));
+	REQUIRE_NO_FAIL(tester.Query("FORCE CHECKPOINT"));
+	bool registered = false;
+	for (idx_t i = 0; i < duckdb_config_count(); i++) {
+		const char *name = nullptr;
+		const char *description = nullptr;
+		REQUIRE(duckdb_get_config_flag(i, &name, &description) == DuckDBSuccess);
+		registered |= string(name) == "anybase_checkpoint_diagnostics";
+	}
+	REQUIRE(registered);
+}
+
+static duckdb::unique_ptr<JSONDocument> CheckpointDiagnostics(duckdb_database database, const char *name = nullptr) {
+	char *json = nullptr;
+	char *error = nullptr;
+	auto status = duckdb_get_checkpoint_diagnostics(database, name, &json, &error);
+	string message = error ? error : "";
+	duckdb_free(error);
+	INFO(message);
+	REQUIRE(status == DuckDBSuccess);
+	REQUIRE(json);
+	string text(json);
+	duckdb_free(json);
+	return JSONDocument::Parse(text.data(), text.size());
+}
+
+static idx_t DiagnosticArraySize(JSONValue array) {
+	idx_t count = 0;
+	array.IterateArray([&](JSONValue) { count++; });
+	return count;
+}
+
+TEST_CASE("Checkpoint diagnostics do not start transactions and validate inputs", "[capi][checkpoint_diagnostics]") {
+	CAPITester tester;
+	OpenCheckpointDiagnosticDatabase(tester, nullptr);
+	REQUIRE(tester.Query("SELECT current_setting('anybase_checkpoint_diagnostics')")->Fetch<bool>(0, 0));
+	REQUIRE(tester.Query("SET GLOBAL anybase_checkpoint_diagnostics = false")->HasError());
+	auto snapshot = CheckpointDiagnostics(tester.database);
+	auto root = snapshot->GetRoot();
+	REQUIRE(root.GetMember("format_version").GetUnsignedInteger() == 1);
+	REQUIRE(DiagnosticArraySize(root.GetMember("active_transactions")) == 0);
+	REQUIRE(root.GetMember("wal_bytes").GetUnsignedInteger() == 0);
+	REQUIRE(root.GetMember("force_checkpoint_waiters").GetUnsignedInteger() == 0);
+	char *json = nullptr;
+	char *error = nullptr;
+	REQUIRE(duckdb_get_checkpoint_diagnostics(nullptr, nullptr, &json, &error) == DuckDBError);
+	REQUIRE(json == nullptr);
+	REQUIRE(error);
+	duckdb_free(error);
+	REQUIRE(duckdb_get_checkpoint_diagnostics(tester.database, nullptr, nullptr, nullptr) == DuckDBError);
+	REQUIRE(duckdb_get_checkpoint_diagnostics(tester.database, "missing", &json, &error) == DuckDBError);
+	REQUIRE(json == nullptr);
+	REQUIRE(error);
+	duckdb_free(error);
+	REQUIRE_NO_FAIL(tester.Query("ATTACH ':memory:' AS diagnostic_attached"));
+	auto attached = CheckpointDiagnostics(tester.database, "diagnostic_attached");
+	REQUIRE(attached->GetRoot().GetMember("database").GetString() == "diagnostic_attached");
+	REQUIRE_NO_FAIL(tester.Query("CREATE TABLE diagnostic_insert(i INTEGER)"));
+	REQUIRE_NO_FAIL(tester.Query("BEGIN"));
+	REQUIRE_NO_FAIL(tester.Query("INSERT INTO diagnostic_insert VALUES (1)"));
+	auto writer = CheckpointDiagnostics(tester.database);
+	REQUIRE(DiagnosticArraySize(writer->GetRoot().GetMember("active_transactions")) == 1);
+	writer->GetRoot().GetMember("active_transactions").IterateArray([&](JSONValue transaction) {
+		REQUIRE_FALSE(transaction.GetMember("read_only").GetBoolean());
+		REQUIRE(transaction.GetMember("holds_vacuum_lock").GetBoolean());
+	});
+	REQUIRE_NO_FAIL(tester.Query("ROLLBACK"));
+}
+
+TEST_CASE("Checkpoint diagnostics identify retained locks while FORCE CHECKPOINT waits",
+          "[capi][checkpoint_diagnostics]") {
+	auto path = TestCreatePath("checkpoint_diagnostics.db");
+	DeleteDatabase(path);
+	{
+		CAPITester tester;
+		OpenCheckpointDiagnosticDatabase(tester, path.c_str());
+		REQUIRE_NO_FAIL(tester.Query("CREATE TABLE checkpoint_diagnostic_data(i INTEGER)"));
+		REQUIRE_NO_FAIL(tester.Query("INSERT INTO checkpoint_diagnostic_data VALUES (0)"));
+		REQUIRE_NO_FAIL(tester.Query("CHECKPOINT"));
+		REQUIRE_NO_FAIL(tester.Query("SET checkpoint_threshold = '1KB'"));
+		duckdb_connection reader = nullptr;
+		duckdb_connection checkpoint = nullptr;
+		REQUIRE(duckdb_connect(tester.database, &reader) == DuckDBSuccess);
+		REQUIRE(duckdb_connect(tester.database, &checkpoint) == DuckDBSuccess);
+		struct Connections {
+			duckdb_connection &reader;
+			duckdb_connection &checkpoint;
+			~Connections() {
+				duckdb_disconnect(&reader);
+				duckdb_disconnect(&checkpoint);
+			}
+		} connections {reader, checkpoint};
+		REQUIRE(duckdb_query(reader, "BEGIN", nullptr) == DuckDBSuccess);
+		REQUIRE(duckdb_query(reader, "SELECT * FROM checkpoint_diagnostic_data", nullptr) == DuckDBSuccess);
+		for (idx_t i = 0; i < 20; i++) {
+			REQUIRE_NO_FAIL(tester.Query("UPDATE checkpoint_diagnostic_data SET i = i + 1"));
+		}
+		bool interrupt_checkpoint = false;
+		SECTION("Finishes after reader commits") {
+		}
+		SECTION("Interrupted checkpoint clears its waiting state") {
+			interrupt_checkpoint = true;
+		}
+		auto before = CheckpointDiagnostics(tester.database);
+		auto root = before->GetRoot();
+		REQUIRE(root.GetMember("wal_bytes").GetUnsignedInteger() > 1024);
+		REQUIRE(root.GetMember("checkpoint_wal_size_limit").GetUnsignedInteger() == 1000);
+		REQUIRE_FALSE(root.GetMember("last_write_checkpoint_allowed").GetBoolean());
+		REQUIRE_FALSE(root.GetMember("last_write_checkpoint_reason").GetString().empty());
+		REQUIRE(DiagnosticArraySize(root.GetMember("active_transactions")) == 1);
+		REQUIRE(DiagnosticArraySize(root.GetMember("retained_committed_transactions")) > 0);
+		root.GetMember("active_transactions").IterateArray([&](JSONValue transaction) {
+			REQUIRE(transaction.GetMember("pins_oldest_snapshot").GetBoolean());
+			REQUIRE_FALSE(transaction.GetMember("holds_checkpoint_lock").GetBoolean());
+		});
+		bool retained_lock = false;
+		root.GetMember("retained_committed_transactions").IterateArray([&](JSONValue transaction) {
+			retained_lock |= transaction.GetMember("holds_checkpoint_lock").GetBoolean();
+		});
+		REQUIRE(retained_lock);
+		atomic<bool> done {false};
+		duckdb_state checkpoint_status = DuckDBError;
+		std::thread worker([&]() {
+			checkpoint_status = duckdb_query(checkpoint, "FORCE CHECKPOINT", nullptr);
+			done = true;
+		});
+		struct WorkerGuard {
+			std::thread &worker;
+			duckdb_connection reader;
+			duckdb_connection checkpoint;
+			~WorkerGuard() {
+				duckdb_interrupt(checkpoint);
+				duckdb_query(reader, "ROLLBACK", nullptr);
+				if (worker.joinable()) {
+					worker.join();
+				}
+			}
+		} worker_guard {worker, reader, checkpoint};
+		bool waiting = false;
+		auto deadline = steady_clock::now() + std::chrono::seconds(5);
+		while (!done && steady_clock::now() < deadline) {
+			auto snapshot = CheckpointDiagnostics(tester.database);
+			if (snapshot->GetRoot().GetMember("force_checkpoint_waiters").GetUnsignedInteger() > 0) {
+				waiting = true;
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		REQUIRE(waiting);
+		REQUIRE_FALSE(done.load());
+		if (interrupt_checkpoint) {
+			duckdb_interrupt(checkpoint);
+		} else {
+			REQUIRE(duckdb_query(reader, "COMMIT", nullptr) == DuckDBSuccess);
+		}
+		deadline = steady_clock::now() + std::chrono::seconds(5);
+		while (!done && steady_clock::now() < deadline) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		REQUIRE(done.load());
+		worker.join();
+		REQUIRE(checkpoint_status == (interrupt_checkpoint ? DuckDBError : DuckDBSuccess));
+		auto finished = CheckpointDiagnostics(tester.database);
+		REQUIRE(finished->GetRoot().GetMember("force_checkpoint_waiters").GetUnsignedInteger() == 0);
+		if (interrupt_checkpoint) {
+			REQUIRE(duckdb_query(reader, "ROLLBACK", nullptr) == DuckDBSuccess);
+			REQUIRE_NO_FAIL(tester.Query("CHECKPOINT"));
+		}
+		auto after = CheckpointDiagnostics(tester.database);
+		REQUIRE(after->GetRoot().GetMember("force_checkpoint_waiters").GetUnsignedInteger() == 0);
+		REQUIRE(after->GetRoot().GetMember("checkpoint_shared_locks").GetUnsignedInteger() == 0);
+		REQUIRE(after->GetRoot().GetMember("wal_bytes").GetUnsignedInteger() == 0);
 	}
 	DeleteDatabase(path);
 }

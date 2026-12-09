@@ -18,6 +18,10 @@
 #include "duckdb/storage/table/commit_version_manager.hpp"
 //end Anybase changes
 
+//begin Anybase changes
+#include "duckdb/common/chrono.hpp"
+//end Anybase changes
+
 namespace duckdb {
 class CheckpointLock;
 class CommitDropState;
@@ -35,6 +39,18 @@ struct CommitInfo {
 	ActiveTransactionState active_transactions = ActiveTransactionState::UNSET;
 	optional_ptr<CommitDropState> drop_state;
 };
+
+//begin Anybase changes
+struct AnybaseTransactionDiagnostics {
+	explicit AnybaseTransactionDiagnostics(connection_t connection_id_p) : connection_id(connection_id_p) {
+	}
+	const connection_t connection_id;
+	const steady_clock::time_point start = steady_clock::now();
+	atomic<bool> checkpoint_lock {false};
+	atomic<bool> vacuum_lock {false};
+	atomic<bool> read_only {true};
+};
+//end Anybase changes
 
 class DuckTransaction : public Transaction {
 public:
@@ -136,6 +152,8 @@ private:
 	bool is_checkpoint_transaction = false;
 //begin Anybase changes
 public:
+	unique_ptr<AnybaseTransactionDiagnostics> diagnostics;
+	void SetReadWrite() override;
 	void PublishCdcMessages();
 	bool ShouldPublishCDCEvent() override;
 	DuckTransaction(DuckTransactionManager &manager, ClientContext &context, transaction_t start_time,

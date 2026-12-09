@@ -32,6 +32,9 @@ private:
 
 class StorageLock {
 public:
+	//begin Anybase changes
+	void GetDiagnosticState(idx_t &readers, bool &writer);
+	//end Anybase changes
 	StorageLock();
 	~StorageLock();
 

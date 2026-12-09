@@ -21,6 +21,9 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/storage/checkpoint/checkpoint_options.hpp"
 #include "duckdb/common/string_util.hpp"
+//begin Anybase changes
+#include "duckdb/common/json_document.hpp"
+//end Anybase changes
 
 namespace duckdb {
 
@@ -47,6 +50,9 @@ bool DuckCleanupInfo::ScheduleCleanup() noexcept {
 }
 
 DuckTransactionManager::DuckTransactionManager(AttachedDatabase &db) : TransactionManager(db) {
+	//begin Anybase changes
+	checkpoint_diagnostics_enabled = DBConfig::Get(db).options.anybase_checkpoint_diagnostics;
+	//end Anybase changes
 	// the first timestamp a real transaction can draw: one past the bootstrap stamp, which is also
 	// the bound the system transaction reads at
 	current_start_timestamp = SYSTEM_TRANSACTION_TIMESTAMP + 1;
@@ -115,6 +121,80 @@ Transaction &DuckTransactionManager::StartTransaction(ClientContext &context) {
 }
 
 //begin Anybase changes
+string DuckTransactionManager::GetCheckpointDiagnostics() {
+	if (!checkpoint_diagnostics_enabled) {
+		throw InvalidInputException("Checkpoint diagnostics are disabled; set anybase_checkpoint_diagnostics=true "
+		                            "when opening the database");
+	}
+	JSONWriter json;
+	auto root = json.CreateObject();
+	json.SetRoot(root);
+	root.Add("format_version", json.CreateUnsignedInteger(1));
+	root.AddString("database", db.GetName().GetIdentifierName());
+	// Do not acquire start_transaction_lock, a checkpoint lock, or a SQL transaction here.
+	lock_guard<mutex> guard(transaction_lock);
+	auto &storage = db.GetStorageManager();
+	root.Add("wal_bytes", json.CreateUnsignedInteger(storage.GetWALSize()));
+	root.Add("wal_entries", json.CreateUnsignedInteger(storage.GetWALEntriesCount()));
+	root.Add("checkpoint_wal_size_limit", json.CreateUnsignedInteger(DBConfig::Get(db).options.checkpoint_wal_size));
+	root.Add("checkpoint_wal_entry_limit",
+	         json.CreateUnsignedInteger(Settings::Get<WalAutocheckpointEntriesSetting>(DBConfig::Get(db))));
+	root.Add("checkpoint_on_commit_disabled",
+	         json.CreateBoolean(Settings::Get<DebugSkipCheckpointOnCommitSetting>(DBConfig::Get(db))));
+	root.Add("last_commit_id", json.CreateUnsignedInteger(GetLastCommit()));
+	root.Add("active_checkpoint_id", json.CreateUnsignedInteger(active_checkpoint.load()));
+	root.Add("force_checkpoint_waiters", json.CreateUnsignedInteger(forced_checkpoint_waiters.load()));
+	idx_t readers;
+	bool writer;
+	checkpoint_lock.GetDiagnosticState(readers, writer);
+	root.Add("checkpoint_shared_locks", json.CreateUnsignedInteger(readers));
+	root.Add("checkpoint_exclusive_lock", json.CreateBoolean(writer));
+	root.Add("last_write_checkpoint_transaction_id", json.CreateUnsignedInteger(last_write_checkpoint_transaction));
+	root.Add("last_write_checkpoint_allowed", json.CreateBoolean(last_write_checkpoint_allowed));
+	root.AddString("last_write_checkpoint_reason", last_write_checkpoint_decision);
+	auto now = steady_clock::now();
+	auto append_transaction = [&](JSONMutableValue array, DuckTransaction &transaction, bool active = false) {
+		auto entry = json.CreateObject();
+		entry.Add("transaction_id", json.CreateUnsignedInteger(transaction.GetTransactionId()));
+		entry.Add("start_id", json.CreateUnsignedInteger(transaction.start_time));
+		entry.Add("commit_id", json.CreateUnsignedInteger(transaction.commit_id));
+		entry.Add("age_ms",
+		          json.CreateSignedInteger(duration_cast<milliseconds>(now - transaction.diagnostics->start).count()));
+		entry.Add("connection_id", json.CreateUnsignedInteger(transaction.diagnostics->connection_id));
+		auto query = transaction.active_query.load();
+		entry.Add("active_query_id", query == MAXIMUM_QUERY_ID ? json.CreateNull() : json.CreateUnsignedInteger(query));
+		entry.Add("read_only", json.CreateBoolean(transaction.diagnostics->read_only.load()));
+		entry.Add("holds_checkpoint_lock", json.CreateBoolean(transaction.diagnostics->checkpoint_lock.load()));
+		entry.Add("holds_vacuum_lock", json.CreateBoolean(transaction.diagnostics->vacuum_lock.load()));
+		entry.Add("pins_oldest_snapshot",
+		          json.CreateBoolean(active && transaction.view.visibility_bound == LowestVisibilityBound()));
+		array.Append(entry);
+	};
+	auto active = json.CreateArray();
+	for (auto &transaction : active_transactions) {
+		append_transaction(active, *transaction, true);
+	}
+	root.Add("active_transactions", active);
+	auto retained = json.CreateArray();
+	for (auto &transaction : recently_committed_transactions) {
+		append_transaction(retained, *transaction);
+	}
+	root.Add("retained_committed_transactions", retained);
+	{
+		lock_guard<mutex> queue_guard(cleanup_queue_lock);
+		root.Add("pending_cleanup_batches", json.CreateUnsignedInteger(cleanup_queue.size()));
+		root.AddString("last_cleanup_error", last_cleanup_error);
+		auto pending = json.CreateArray();
+		if (!cleanup_queue.empty()) {
+			for (auto &transaction : cleanup_queue.front()->transactions) {
+				append_transaction(pending, *transaction);
+			}
+		}
+		root.Add("first_pending_cleanup_transactions", pending);
+	}
+	return json.ToString();
+}
+
 void DuckTransactionManager::SetActiveCheckpoint(idx_t checkpoint_id, CommitHLC snapshot_hlc) {
 	lock_guard<mutex> lock(transaction_lock);
 	checkpoint_hlc = snapshot_hlc;
@@ -324,6 +404,21 @@ void DuckTransactionManager::Checkpoint(ClientContext &context, bool force) {
 		}
 
 	} else {
+		//begin Anybase changes
+		struct WaitRegistration {
+			explicit WaitRegistration(atomic<idx_t> *count_p) : count(count_p) {
+				if (count) {
+					(*count)++;
+				}
+			}
+			~WaitRegistration() {
+				if (count) {
+					(*count)--;
+				}
+			}
+			atomic<idx_t> *count;
+		} waiting(checkpoint_diagnostics_enabled ? &forced_checkpoint_waiters : nullptr);
+		//end Anybase changes
 		// force checkpoint - wait to get an exclusive lock
 		// grab the start_transaction_lock to prevent new transactions from starting
 		lock_guard<mutex> start_lock(start_transaction_lock);
@@ -382,8 +477,17 @@ void DuckTransactionManager::CleanupTransactions() {
 			top_cleanup_info->Cleanup();
 		} catch (FatalException &) {
 			throw;
-		} catch (std::exception &) {
+			//begin Anybase changes
+		} catch (std::exception &ex) {
+			if (checkpoint_diagnostics_enabled) {
+				try {
+					lock_guard<mutex> q_lock(cleanup_queue_lock);
+					last_cleanup_error = ex.what();
+				} catch (...) {
+				}
+			}
 			return;
+			//end Anybase changes
 		}
 		{
 			lock_guard<mutex> q_lock(cleanup_queue_lock);
@@ -549,6 +653,17 @@ ErrorData DuckTransactionManager::CommitTransaction(ClientContext &context, Tran
 			transaction.catalog_version = ++last_committed_version;
 		}
 	}
+	//begin Anybase changes
+	if (checkpoint_diagnostics_enabled && !transaction.IsReadOnly()) {
+		// Diagnostics must never turn a successful commit into an error.
+		try {
+			last_write_checkpoint_decision = checkpoint_decision.reason;
+			last_write_checkpoint_transaction = transaction.GetTransactionId();
+			last_write_checkpoint_allowed = checkpoint_decision.can_checkpoint;
+		} catch (...) {
+		}
+	}
+	//end Anybase changes
 	OnCommitCheckpointDecision(checkpoint_decision, transaction);
 
 	if (!checkpoint_decision.can_checkpoint && lock) {

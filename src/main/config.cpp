@@ -287,11 +287,20 @@ static const ConfigurationAlias setting_aliases[] = {
     DUCKDB_SETTING_ALIAS("worker_threads", ThreadsSetting),
     FINAL_ALIAS};
 
+//begin Anybase changes
+// Keep fork settings outside the generated upstream registry.
+static const ConfigurationOption anybase_checkpoint_diagnostics_option =
+    DUCKDB_GLOBAL(AnybaseCheckpointDiagnosticsSetting);
+//end Anybase changes
+
 vector<ConfigurationOption> DBConfig::GetOptions() {
 	vector<ConfigurationOption> options;
 	for (idx_t index = 0; internal_options[index].name; index++) {
 		options.push_back(internal_options[index]);
 	}
+	//begin Anybase changes
+	options.push_back(anybase_checkpoint_diagnostics_option);
+	//end Anybase changes
 	return options;
 }
 
@@ -325,7 +334,9 @@ void SettingCallbackInfo::WarnDeprecated(const string &name) const {
 }
 
 idx_t DBConfig::GetOptionCount() {
-	return sizeof(internal_options) / sizeof(ConfigurationOption) - 1;
+	//begin Anybase changes
+	return sizeof(internal_options) / sizeof(ConfigurationOption);
+	//end Anybase changes
 }
 
 idx_t DBConfig::GetAliasCount() {
@@ -340,10 +351,18 @@ vector<Identifier> DBConfig::GetOptionNames() {
 	for (idx_t index = 0; setting_aliases[index].alias; index++) {
 		names.emplace_back(setting_aliases[index].alias);
 	}
+	//begin Anybase changes
+	names.emplace_back(anybase_checkpoint_diagnostics_option.name);
+	//end Anybase changes
 	return names;
 }
 
 optional_ptr<const ConfigurationOption> DBConfig::GetOptionByIndex(idx_t target_index) {
+	//begin Anybase changes
+	if (target_index == GetOptionCount() - 1) {
+		return &anybase_checkpoint_diagnostics_option;
+	}
+	//end Anybase changes
 	if (target_index >= GetOptionCount()) {
 		return nullptr;
 	}
@@ -358,6 +377,11 @@ optional_ptr<const ConfigurationAlias> DBConfig::GetAliasByIndex(idx_t target_in
 }
 
 static optional_ptr<const ConfigurationOption> FindOptionByName(const Identifier &name) {
+	//begin Anybase changes
+	if (name == anybase_checkpoint_diagnostics_option.name) {
+		return &anybase_checkpoint_diagnostics_option;
+	}
+	//end Anybase changes
 	for (idx_t index = 0; internal_options[index].name; index++) {
 		if (internal_options[index].name == name) {
 			return internal_options + index;

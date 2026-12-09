@@ -2705,4 +2705,19 @@ struct GeneratedSettingInfo {
 // End of the auto-generated list of settings structures
 //===--------------------------------------------------------------------===//
 
+//begin Anybase changes
+struct AnybaseCheckpointDiagnosticsSetting {
+	using RETURN_TYPE = bool;
+	static constexpr const char *Name = "anybase_checkpoint_diagnostics";
+	static constexpr const char *Description =
+	    "Enable checkpoint diagnostic tracking (default false; set when opening the database).";
+	static constexpr const char *InputType = "BOOLEAN";
+	static constexpr bool IsDebug = false;
+	static constexpr bool IsDeprecated = false;
+	static void SetGlobal(DatabaseInstance *db, DBConfig &config, const Value &input);
+	static void ResetGlobal(DatabaseInstance *db, DBConfig &config);
+	static Value GetSetting(const ClientContext &context);
+};
+//end Anybase changes
+
 } // namespace duckdb
