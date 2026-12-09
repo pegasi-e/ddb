@@ -23,6 +23,9 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/storage/table/append_state.hpp"
 #include "duckdb/storage/table/data_table_info.hpp"
+#include "duckdb/storage/table/row_group_collection.hpp"
+#include "duckdb/storage/table/row_group.hpp"
+#include "duckdb/storage/table/column_data.hpp"
 
 #include <vector>
 #include <random>
@@ -876,23 +879,37 @@ TEST_CASE("ART buffer lookup pins survive collisions and unwind before allocator
 			Store<uint64_t>(1000 + i, allocator.Get(ptr, true));
 			pointers.push_back(ptr);
 		}
+		duckdb::unique_ptr<SegmentHandle> retained_handle;
 		{
 			FixedSizeAllocator::LookupCache cache;
 			cache.Bind(allocator);
+			auto first_handle = allocator.GetReadHandle(pointers[0]);
+			retained_handle = make_uniq<SegmentHandle>(std::move(first_handle));
 			for (idx_t pass = 0; pass < 3; pass++) {
 				for (idx_t r = 0; r < pointers.size(); r++) {
 					auto i = pass % 2 ? pointers.size() - 1 - r : r;
-					REQUIRE(Load<uint64_t>(allocator.Get(pointers[i], false)) == 1000 + i);
+					auto read_handle = allocator.GetReadHandle(pointers[i]);
+					REQUIRE(Load<uint64_t>(read_handle.GetPtr()) == 1000 + i);
+					REQUIRE(Load<uint64_t>(retained_handle->GetPtr()) == 1000);
 				}
 			}
 			// Preserve a read-to-dirty transition for an already cached buffer.
 			Store<uint64_t>(777, allocator.Get(pointers[0], true));
 			REQUIRE(Load<uint64_t>(allocator.Get(pointers[0], false)) == 777);
+			REQUIRE(Load<uint64_t>(retained_handle->GetPtr()) == 777);
 		}
+		REQUIRE(Load<uint64_t>(retained_handle->GetPtr()) == 777);
+		{
+			auto uncached_handle = allocator.GetReadHandle(pointers[1]);
+			*retained_handle = std::move(uncached_handle);
+			REQUIRE(Load<uint64_t>(retained_handle->GetPtr()) == 1001);
+		}
+		retained_handle.reset();
 		try {
 			FixedSizeAllocator::LookupCache cache;
 			cache.Bind(allocator);
-			REQUIRE(Load<uint64_t>(allocator.Get(pointers[0], false)) == 777);
+			auto read_handle = allocator.GetReadHandle(pointers[0]);
+			REQUIRE(Load<uint64_t>(read_handle.GetPtr()) == 777);
 			throw InvalidInputException("exercise cache cleanup");
 		} catch (const InvalidInputException &) {
 		}
@@ -1131,6 +1148,12 @@ TEST_CASE("Merger fetch reuse preserves compressed nullable columns and skipped 
 }
 
 TEST_CASE("Merger validity no-op guard preserves overlays snapshots and rollback", "[merger][validityreuse]") {
+	bool ordered = false;
+	SECTION("Shuffled numeric gather") {
+	}
+	SECTION("Ordered numeric range views") {
+		ordered = true;
+	}
 	auto path = TestCreatePath("merger_validity_noop.db");
 	DeleteDatabase(path);
 	const idx_t rows = STANDARD_VECTOR_SIZE * 2 + 13;
@@ -1145,7 +1168,7 @@ TEST_CASE("Merger validity no-op guard preserves overlays snapshots and rollback
 			batch.Initialize(Allocator::DefaultAllocator(), {LogicalType::BIGINT, LogicalType::BIGINT}, rows);
 			batch.SetCardinality(rows);
 			for (idx_t i = 0; i < rows; i++) {
-				auto id = rows - 1 - i;
+				auto id = ordered ? i : rows - 1 - i;
 				batch.SetValue(0, i, Value::BIGINT(id));
 				batch.SetValue(1, i,
 				               nulls && id % 3 == 0 ? Value(LogicalType::BIGINT) : Value::BIGINT(generation + id));
@@ -1191,6 +1214,12 @@ TEST_CASE("Merger validity no-op guard preserves overlays snapshots and rollback
 TEST_CASE("Merger numeric gather refreshes validity and checks constraints", "[merger][payloadreuse]") {
 	DuckDB db(nullptr);
 	Connection con(db);
+	bool ordered = false;
+	SECTION("Shuffled numeric gather") {
+	}
+	SECTION("Ordered numeric range views") {
+		ordered = true;
+	}
 	const idx_t rows = STANDARD_VECTOR_SIZE * 3 + 17;
 	GroupingQuery(con,
 	              "CREATE TABLE gather_numeric(id BIGINT PRIMARY KEY, n BIGINT CHECK(n>=0), d DOUBLE, u USMALLINT)");
@@ -1202,7 +1231,7 @@ TEST_CASE("Merger numeric gather refreshes validity and checks constraints", "[m
 		                 {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::DOUBLE, LogicalType::USMALLINT}, rows);
 		batch.SetCardinality(rows);
 		for (idx_t i = 0; i < rows; i++) {
-			auto id = rows - 1 - i;
+			auto id = ordered ? i : rows - 1 - i;
 			batch.SetValue(0, i, Value::BIGINT(id));
 			batch.SetValue(1, i,
 			               invalid && id == rows - 1              ? Value::BIGINT(-1)
@@ -1229,5 +1258,186 @@ TEST_CASE("Merger numeric gather refreshes validity and checks constraints", "[m
 	        int64_t(STANDARD_VECTOR_SIZE + 17));
 	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM gather_numeric WHERE d>=" + std::to_string(rows - 1) + ".5") ==
 	        1);
+}
+
+static void AddReferenceNumericStatistics(BaseStatistics &stats, const Value &value) {
+	if (value.IsNull()) {
+		stats.SetHasNullFast();
+		return;
+	}
+	stats.SetHasNoNullFast();
+	switch (value.type().InternalType()) {
+	case PhysicalType::BOOL:
+		stats.UpdateNumericStats<bool>(value.GetValueUnsafe<bool>());
+		break;
+	case PhysicalType::INT8:
+		stats.UpdateNumericStats<int8_t>(value.GetValueUnsafe<int8_t>());
+		break;
+	case PhysicalType::INT16:
+		stats.UpdateNumericStats<int16_t>(value.GetValueUnsafe<int16_t>());
+		break;
+	case PhysicalType::INT32:
+		stats.UpdateNumericStats<int32_t>(value.GetValueUnsafe<int32_t>());
+		break;
+	case PhysicalType::INT64:
+		stats.UpdateNumericStats<int64_t>(value.GetValueUnsafe<int64_t>());
+		break;
+	case PhysicalType::INT128:
+		stats.UpdateNumericStats<hugeint_t>(value.GetValueUnsafe<hugeint_t>());
+		break;
+	case PhysicalType::UINT8:
+		stats.UpdateNumericStats<uint8_t>(value.GetValueUnsafe<uint8_t>());
+		break;
+	case PhysicalType::UINT16:
+		stats.UpdateNumericStats<uint16_t>(value.GetValueUnsafe<uint16_t>());
+		break;
+	case PhysicalType::UINT32:
+		stats.UpdateNumericStats<uint32_t>(value.GetValueUnsafe<uint32_t>());
+		break;
+	case PhysicalType::UINT64:
+		stats.UpdateNumericStats<uint64_t>(value.GetValueUnsafe<uint64_t>());
+		break;
+	case PhysicalType::UINT128:
+		stats.UpdateNumericStats<uhugeint_t>(value.GetValueUnsafe<uhugeint_t>());
+		break;
+	case PhysicalType::FLOAT:
+		stats.UpdateNumericStats<float>(value.GetValueUnsafe<float>());
+		break;
+	case PhysicalType::DOUBLE:
+		stats.UpdateNumericStats<double>(value.GetValueUnsafe<double>());
+		break;
+	case PhysicalType::INTERVAL:
+		stats.UpdateNumericStats<interval_t>(value.GetValueUnsafe<interval_t>());
+		break;
+	default:
+		throw InternalException("Unexpected statistics test type");
+	}
+}
+
+TEST_CASE("Merger numeric statistics match generic merging across NULLs and boundaries", "[merger][statistics]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	struct StatsCase {
+		string type;
+		string low;
+		string high;
+	};
+	const StatsCase cases[] = {
+	    {"BOOLEAN", "false", "true"},
+	    {"TINYINT", "-128", "127"},
+	    {"SMALLINT", "-32768", "32767"},
+	    {"INTEGER", "-2147483648", "2147483647"},
+	    {"BIGINT", "-9223372036854775808", "9223372036854775807"},
+	    {"HUGEINT", "'-170141183460469231731687303715884105728'", "'170141183460469231731687303715884105727'"},
+	    {"UTINYINT", "0", "255"},
+	    {"USMALLINT", "0", "65535"},
+	    {"UINTEGER", "0", "4294967295"},
+	    {"UBIGINT", "0", "18446744073709551615"},
+	    {"UHUGEINT", "0", "'340282366920938463463374607431768211455'"},
+	    {"FLOAT", "'-Infinity'", "'Infinity'"},
+	    {"DOUBLE", "'-Infinity'", "'Infinity'"},
+	    {"FLOAT", "'-0.0'", "'0.0'"},
+	    {"DOUBLE", "'-0.0'", "'0.0'"},
+	    {"DECIMAL(4,2)", "-99.99", "99.99"},
+	    {"DECIMAL(9,2)", "-9999999.99", "9999999.99"},
+	    {"DECIMAL(18,2)", "-9999999999999999.99", "9999999999999999.99"},
+	    {"DECIMAL(38,2)", "'-999999999999999999999999999999999999.99'", "'999999999999999999999999999999999999.99'"},
+	    {"INTERVAL", "'-2 months'", "'90 days'"},
+	    {"UUID", "'00000000-0000-0000-0000-000000000000'", "'ffffffff-ffff-ffff-ffff-ffffffffffff'"},
+	};
+	for (idx_t case_idx = 0; case_idx < sizeof(cases) / sizeof(cases[0]); case_idx++) {
+		auto &test = cases[case_idx];
+		INFO(test.type);
+		auto name = "stats_case_" + std::to_string(case_idx);
+		ConflictQuery(con, "CREATE TABLE " + name + "(id INTEGER PRIMARY KEY, v " + test.type + ")");
+		ConflictQuery(con, "INSERT INTO " + name + " VALUES (0,NULL),(1,NULL)");
+		ConflictQuery(con, "CHECKPOINT");
+		std::vector<std::pair<string, string>> rounds = {
+		    {"NULL", "NULL"}, {test.low, test.high}, {test.high, test.low}, {"NULL", test.low}};
+		if (test.type == "FLOAT" || test.type == "DOUBLE") {
+			rounds.emplace_back("'NaN'", "'Infinity'");
+			rounds.emplace_back("'-Infinity'", "'-0.0'");
+			rounds.emplace_back("'0.0'", "'NaN'");
+			rounds.emplace_back("'NaN'", "'NaN'");
+		}
+		duckdb::unique_ptr<BaseStatistics> expected;
+		for (auto &round : rounds) {
+			auto input =
+			    con.Query("SELECT 0::INTEGER AS id, CAST(" + round.first + " AS " + test.type +
+			              ") AS v UNION ALL SELECT 1::INTEGER, CAST(" + round.second + " AS " + test.type + ")");
+			REQUIRE(!input->HasError());
+			DataChunk batch;
+			batch.Initialize(Allocator::DefaultAllocator(), input->GetTypes());
+			while (auto part = input->Fetch()) {
+				batch.Append(*part);
+			}
+			auto &type = batch.data[1].GetType();
+			if (!expected) {
+				expected = BaseStatistics::CreateEmpty(type).ToUnique();
+			}
+			auto update_stats = BaseStatistics::CreateEmpty(type);
+			for (idx_t r = 0; r < batch.size(); r++) {
+				AddReferenceNumericStatistics(update_stats, batch.GetValue(1, r));
+			}
+			expected->Merge(update_stats);
+			Merger merger(con, name);
+			merger.AppendDataChunk(batch);
+			merger.Close();
+			con.context->RunFunctionInTransaction([&]() {
+				auto &table = Catalog::GetEntry<TableCatalogEntry>(*con.context, INVALID_CATALOG, DEFAULT_SCHEMA,
+				                                                   Identifier(name));
+				auto group = table.GetStorage().GetRowGroupCollection()->GetRowGroupByRowNumber(0);
+				auto actual = group->GetNode().GetStatistics(1);
+				REQUIRE(actual);
+				REQUIRE(actual->ToString() == expected->ToString());
+				REQUIRE(NumericStats::IsConstant(*actual) == NumericStats::IsConstant(*expected));
+			});
+		}
+	}
+}
+TEST_CASE("Merger identity schema and reordered defaults preserve values", "[merger][schema]") {
+	DuckDB db(nullptr);
+	Connection con(db);
+	GroupingQuery(con, "CREATE TABLE schema_merge(id BIGINT PRIMARY KEY, n BIGINT DEFAULT 42 CHECK(n>=0), "
+	                   "s VARCHAR DEFAULT 'default payload longer than inline storage')");
+	{
+		Merger merger(con, "schema_merge");
+		merger.AppendRow(int64_t(1), int64_t(10), "first payload longer than inline storage");
+		merger.Close();
+	}
+	GroupingQuery(con, "CHECKPOINT");
+	GroupingQuery(con, "BEGIN");
+	{
+		Merger merger(con, "schema_merge");
+		merger.AddColumn(Identifier("id"));
+		merger.AddColumn(Identifier("n"));
+		merger.AddColumn(Identifier("s"));
+		merger.AppendRow(int64_t(1), int64_t(20), "replacement payload longer than inline storage");
+		merger.AppendRow(int64_t(2), Value(LogicalType::BIGINT), Value(LogicalType::VARCHAR));
+		merger.Close();
+	}
+	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM schema_merge WHERE (id=1 AND n=20 AND "
+	                            "s='replacement payload longer than inline storage') OR "
+	                            "(id=2 AND n IS NULL AND s IS NULL)") == 2);
+	GroupingQuery(con, "ROLLBACK");
+	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM schema_merge WHERE id=1 AND n=10 AND "
+	                            "s='first payload longer than inline storage'") == 1);
+	{
+		Merger merger(con, "schema_merge");
+		merger.AddColumn(Identifier("s"));
+		merger.AddColumn(Identifier("n"));
+		merger.AddColumn(Identifier("id"));
+		merger.AppendRow("reordered payload longer than inline storage", int64_t(30), int64_t(1));
+		merger.Close();
+	}
+	{
+		Merger merger(con, "schema_merge");
+		merger.AddColumn(Identifier("id"));
+		merger.AppendRow(int64_t(3));
+		merger.Close();
+	}
+	REQUIRE(ConflictScalar(con, "SELECT count(*) FROM schema_merge WHERE (id=1 AND n=30 AND "
+	                            "s='reordered payload longer than inline storage') OR "
+	                            "(id=3 AND n=42 AND s='default payload longer than inline storage')") == 2);
 }
 //end Anybase changes

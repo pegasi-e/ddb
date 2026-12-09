@@ -10,6 +10,9 @@ add_subdirectory(table)
 add_library_unity(
   duckdb_storage
   OBJECT
+  # //begin Anybase changes
+  anybase_metadata.cpp
+  # //end Anybase changes
   arena_allocator.cpp
   buffer_manager.cpp
   checkpoint_manager.cpp

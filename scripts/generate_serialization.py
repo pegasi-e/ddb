@@ -345,6 +345,9 @@ supported_member_entries = [
     "type",
     "property",
     "serialize_property",
+    # //begin Anybase changes
+    "deserialize_expression",
+    # //end Anybase changes
     "deserialize_property",
     "base",
     "default",
@@ -426,6 +429,9 @@ class MemberVariable:
         self.deserialize_default = None
         # When set, the property is still read into a local during deserialization, but the generated code does not
         # auto-assign it to the result. Use together with finalize_deserialization to apply the value conditionally.
+        # //begin Anybase changes
+        self.deserialize_expression = entry.get("deserialize_expression")
+        # //end Anybase changes
         self.deserialize_skip_assign = entry.get("deserialize_skip_assign", False)
         # When set, the property is only serialized for storage versions older than this version (newer versions use
         # a replacement property). Deserialization is unaffected - the property is still read (with a default).
@@ -610,6 +616,11 @@ class SerializableClass:
         # accessor call (e.g. qualified_name.NameMutable()), which is not a valid identifier. Use the
         # member name as the local variable instead.
         property_name = deserialize_local_name(entry)
+        # //begin Anybase changes
+        if entry.deserialize_expression:
+            target = f"{base}->{entry.deserialize_property}" if base else f"auto {property_name}"
+            return f"\t{target} = {entry.deserialize_expression};\n"
+        # //end Anybase changes
         template = DESERIALIZE_ELEMENT_FORMAT
         if base:
             template = DESERIALIZE_ELEMENT_BASE_FORMAT.replace("{base_property}", base.replace("*", ""))

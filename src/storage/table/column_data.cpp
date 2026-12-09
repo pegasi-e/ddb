@@ -1304,8 +1304,10 @@ PersistentColumnData PersistentColumnData::Deserialize(Deserializer &deserialize
 	} break;
 	}
 	//begin Anybase changes
-
-	result.commit_version = deserializer.ReadPropertyWithExplicitDefault<idx_t>(60001, "commit_version", 0);
+	// VARIANT handles its own field 103 above; ordinary columns used it for legacy versions.
+	const auto legacy_commit_version = deserializer.ReadPropertyWithDefault<idx_t>(103, "legacy_commit_version");
+	result.commit_version =
+	    deserializer.ReadPropertyWithExplicitDefault<idx_t>(60001, "commit_version", legacy_commit_version);
 	//end Anybase changes
 	return result;
 }

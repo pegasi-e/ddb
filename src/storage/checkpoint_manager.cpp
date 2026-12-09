@@ -39,6 +39,10 @@
 #include "duckdb/storage/data_table.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 
+//begin Anybase changes
+#include "duckdb/storage/anybase_metadata.hpp"
+//end Anybase changes
+
 namespace duckdb {
 
 ActiveCheckpointWrapper::ActiveCheckpointWrapper(optional_ptr<ClientContext> context, AttachedDatabase &db_p,
@@ -273,6 +277,10 @@ void SingleFileCheckpointWriter::CreateCheckpoint() {
 	 */
 	BinarySerializer serializer(*metadata_writer, SerializationOptions(db));
 	serializer.Begin();
+	//begin Anybase changes
+	serializer.WriteProperty(AnybaseMetadataReader::FORMAT_FIELD_ID, "anybase_metadata_format",
+	                         AnybaseMetadataReader::CURRENT_FORMAT);
+	//end Anybase changes
 	serializer.WriteList(100, "catalog_entries", catalog_entries.size(), [&](Serializer::List &list, idx_t i) {
 		auto &entry = catalog_entries[i];
 		list.WriteObject([&](Serializer &obj) { WriteEntry(entry.get(), obj); });
@@ -378,12 +386,23 @@ void SingleFileCheckpointWriter::CreateCheckpoint() {
 		index_list.MergeCheckpointDeltas(options.checkpoint_id);
 	}
 	active_checkpoint.Commit();
+	//begin Anybase changes
+	if (options.anybase_rewrite_metadata) {
+		storage_manager.FinishAnybaseMetadataRewrite();
+	}
+	//end Anybase changes
 }
 
 void CheckpointReader::LoadCheckpoint(CatalogTransaction transaction, MetadataReader &reader) {
 	BinaryDeserializer deserializer(reader);
 	deserializer.Set<Catalog &>(catalog);
 	deserializer.Begin();
+	//begin Anybase changes
+	auto &storage = catalog.GetAttached().GetStorageManager();
+	auto format = AnybaseMetadataReader::ReadFormat(deserializer);
+	AnybaseMetadataReader state(storage, !format && storage.CanContainAnybaseLegacyMetadata());
+	deserializer.GetSerializationData().SetCustom(state);
+	//end Anybase changes
 	deserializer.ReadList(100, "catalog_entries", [&](Deserializer::List &list, idx_t i) {
 		return list.ReadObject([&](Deserializer &obj) { ReadEntry(transaction, obj); });
 	});
@@ -397,6 +416,9 @@ void CheckpointReader::LoadCheckpoint(CatalogTransaction transaction, MetadataRe
 	deserializer.End();
 	//begin Anybase changes
 	DuckTransactionManager::Get(catalog.GetAttached()).RestoreCommitHLC(commit_hlc);
+	//end Anybase changes
+	//begin Anybase changes
+	storage.SetAnybaseLegacyCatalog(state.legacy);
 	//end Anybase changes
 	deserializer.Unset<Catalog>();
 }

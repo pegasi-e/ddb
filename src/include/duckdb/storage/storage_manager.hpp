@@ -123,6 +123,34 @@ public:
 	virtual BlockManager &GetBlockManager() = 0;
 	virtual void Destroy();
 
+	//begin Anybase changes
+	bool CanContainAnybaseLegacyMetadata() const {
+		return anybase_legacy_source;
+	}
+	void SetAnybaseMetadataSourceVersion(StorageVersion version) {
+		anybase_legacy_source = IsPriorToVersion(StorageVersion::V2_0_0, version);
+	}
+	void MarkAnybaseLegacyMetadata() {
+		if (read_only) {
+			throw IOException("Legacy Anybase metadata requires one read-write open before read-only access");
+		}
+		anybase_legacy_metadata = true;
+	}
+	bool HasAnybaseLegacyCatalog() const {
+		return anybase_legacy_catalog;
+	}
+	void SetAnybaseLegacyCatalog(bool legacy) {
+		anybase_legacy_catalog = legacy;
+	}
+	bool RequiresAnybaseMetadataRewrite() const {
+		return anybase_legacy_metadata;
+	}
+	void FinishAnybaseMetadataRewrite() {
+		anybase_legacy_metadata = false;
+		anybase_legacy_catalog = false;
+	}
+	//end Anybase changes
+
 	void SetStorageVersion(const StorageVersion &version) {
 		storage_version = version;
 	}
@@ -170,6 +198,11 @@ protected:
 	virtual void LoadDatabase(QueryContext context) = 0;
 
 protected:
+	//begin Anybase changes
+	bool anybase_legacy_source = false;
+	bool anybase_legacy_metadata = false;
+	bool anybase_legacy_catalog = false;
+	//end Anybase changes
 	//! The attached database managed by this storage manager.
 	AttachedDatabase &db;
 	//! The path of the database

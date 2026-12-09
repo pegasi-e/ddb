@@ -2,6 +2,8 @@
 #include "capi_tester.hpp"
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
+#include "duckdb/common/vector/vector_iterator.hpp"
+#include "duckdb/common/arrow/arrow.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/query_result.hpp"
 #include "duckdb/main/query_result_stream.hpp"
@@ -13,6 +15,17 @@
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/storage/table/commit_version_manager.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
+#include "duckdb/common/serializer/binary_serializer.hpp"
+#include "duckdb/common/serializer/binary_deserializer.hpp"
+#include "duckdb/common/serializer/memory_stream.hpp"
+#include "duckdb/storage/table/column_data.hpp"
+#include "duckdb/parser/parsed_data/create_schema_info.hpp"
+#include "duckdb/parser/parsed_data/create_type_info.hpp"
+#include "duckdb/catalog/catalog_entry/type_catalog_entry.hpp"
+#include "duckdb/storage/anybase_metadata.hpp"
+#include "duckdb/transaction/meta_transaction.hpp"
+#include "anybase_legacy_metadata_fixture.hpp"
+#include "miniz.hpp"
 
 #include <atomic>
 #include <fstream>
@@ -5341,5 +5354,584 @@ TEST_CASE("Commit HLC survives checkpoint on shutdown", "[capi][commit_hlc][wal]
 		REQUIRE_NO_FAIL(*rows);
 		REQUIRE(rows->Fetch<int32_t>(0, 0) == 42);
 	}
+}
+
+struct LegacyColumnVersionFixture {
+	LogicalType type;
+	idx_t legacy_version;
+	optional_idx current_version;
+	duckdb::vector<LegacyColumnVersionFixture> children;
+
+	LegacyColumnVersionFixture(const LogicalType &type_p, idx_t legacy_version_p, optional_idx current_version_p)
+	    : type(type_p), legacy_version(legacy_version_p), current_version(current_version_p) {
+		if (type.InternalType() == PhysicalType::BIT) {
+			return;
+		}
+		children.emplace_back(LogicalType(LogicalTypeId::VALIDITY), legacy_version + 1, current_version);
+		if (type.InternalType() == PhysicalType::LIST) {
+			children.emplace_back(ListType::GetChildType(type), legacy_version + 2, current_version);
+		} else if (type.InternalType() == PhysicalType::ARRAY) {
+			children.emplace_back(ArrayType::GetChildType(type), legacy_version + 2, current_version);
+		} else if (type.InternalType() == PhysicalType::STRUCT) {
+			for (auto &child : StructType::GetChildTypes(type)) {
+				children.emplace_back(child.second, legacy_version + children.size() + 1, current_version);
+			}
+		}
+	}
+
+	void Serialize(Serializer &serializer) const {
+		serializer.WritePropertyWithDefault(100, "data_pointers", duckdb::vector<DataPointer>());
+		if (!children.empty()) {
+			serializer.WriteProperty(101, "validity", children[0]);
+		}
+		if (type.InternalType() == PhysicalType::LIST || type.InternalType() == PhysicalType::ARRAY) {
+			serializer.WriteProperty(102, "child_column", children[1]);
+		} else if (type.InternalType() == PhysicalType::STRUCT) {
+			serializer.WriteList(102, "sub_columns", children.size() - 1,
+			                     [&](Serializer::List &list, idx_t i) { list.WriteElement(children[i + 1]); });
+		}
+		serializer.WriteProperty(103, "legacy_commit_version", legacy_version);
+		if (current_version.IsValid()) {
+			serializer.WriteProperty(60001, "commit_version", current_version.GetIndex());
+		}
+	}
+};
+
+static void CheckMigratedColumnVersions(const PersistentColumnData &actual, const LegacyColumnVersionFixture &fixture) {
+	REQUIRE(actual.logical_type == fixture.type);
+	REQUIRE(actual.commit_version ==
+	        (fixture.current_version.IsValid() ? fixture.current_version.GetIndex() : fixture.legacy_version));
+	REQUIRE(actual.child_columns.size() == fixture.children.size());
+	for (idx_t i = 0; i < fixture.children.size(); i++) {
+		CheckMigratedColumnVersions(actual.child_columns[i], fixture.children[i]);
+	}
+}
+
+TEST_CASE("Legacy column metadata preserves counters and current fields take precedence", "[anybase][migration]") {
+	duckdb::vector<LogicalType> types = {
+	    LogicalType::BIGINT,
+	    LogicalType::VARCHAR,
+	    LogicalType::BOOLEAN,
+	    LogicalType::DOUBLE,
+	    LogicalType::UUID,
+	    LogicalType::DATE,
+	    LogicalType::DECIMAL(18, 2),
+	    LogicalType::LIST(LogicalType::BIGINT),
+	    LogicalType::ARRAY(LogicalType::VARCHAR, 3),
+	    LogicalType::STRUCT({{"i", LogicalType::BIGINT}, {"s", LogicalType::LIST(LogicalType::VARCHAR)}})};
+	for (auto &type : types) {
+		for (auto current : {optional_idx(), optional_idx(0), optional_idx(9001)}) {
+			LegacyColumnVersionFixture fixture(type, 9264, current);
+			MemoryStream stream;
+			BinarySerializer::Serialize(fixture, stream);
+			stream.Rewind();
+			BinaryDeserializer reader(stream);
+			reader.Set<const LogicalType &>(type);
+			reader.Begin();
+			auto result = PersistentColumnData::Deserialize(reader);
+			reader.End();
+			reader.Unset<LogicalType>();
+			CheckMigratedColumnVersions(result, fixture);
+		}
+	}
+}
+
+struct TableVersionFieldFixture {
+	idx_t legacy_version;
+	optional_idx current_version;
+	Identifier extension_name;
+
+	void Serialize(Serializer &serializer) const {
+		serializer.WriteProperty(100, "type", CatalogType::SCHEMA_ENTRY);
+		serializer.WriteProperty(105, "on_conflict", OnCreateConflict::ERROR_ON_CONFLICT);
+		serializer.WritePropertyWithDefault(110, "extension_name", extension_name);
+		serializer.WriteProperty(60000, "legacy_commit_version_60000", legacy_version);
+		if (current_version.IsValid()) {
+			serializer.WriteProperty(61000, "commit_version", current_version.GetIndex());
+		}
+	}
+};
+
+TEST_CASE("Table versions migrate from 60000 without colliding with upstream extension names", "[anybase][migration]") {
+	for (auto current : {optional_idx(), optional_idx(0), optional_idx(9001)}) {
+		TableVersionFieldFixture fixture {9264, current, Identifier("registered_extension")};
+		MemoryStream stream;
+		BinarySerializer::Serialize(fixture, stream);
+		stream.Rewind();
+		auto result = BinaryDeserializer::Deserialize<CreateInfo>(stream);
+		REQUIRE(result->commit_version == (current.IsValid() ? current.GetIndex() : fixture.legacy_version));
+		REQUIRE(result->extension_name == fixture.extension_name);
+		REQUIRE(result->type == CatalogType::SCHEMA_ENTRY);
+	}
+	CreateSchemaInfo original;
+	original.commit_version = 123456;
+	original.extension_name = Identifier("registered_extension");
+	MemoryStream stream;
+	BinarySerializer::Serialize(original, stream);
+	stream.Rewind();
+	auto roundtrip = BinaryDeserializer::Deserialize<CreateInfo>(stream);
+	REQUIRE(roundtrip->commit_version == original.commit_version);
+	REQUIRE(roundtrip->extension_name == original.extension_name);
+}
+
+static void WriteLegacyMetadataFixture(const string &path) {
+	DeleteDatabase(path);
+	duckdb::vector<unsigned char> data(anybase_legacy_metadata_fixture_size);
+	auto size = duckdb_miniz::mz_ulong(data.size());
+	REQUIRE(duckdb_miniz::mz_uncompress(data.data(), &size, anybase_legacy_metadata_fixture,
+	                                    sizeof(anybase_legacy_metadata_fixture)) == duckdb_miniz::MZ_OK);
+	REQUIRE(size == data.size());
+	std::ofstream output(path, std::ios::binary);
+	output.write(reinterpret_cast<const char *>(data.data()), data.size());
+	REQUIRE(output.good());
+}
+
+static void CheckLegacyMetadataFixture(CAPITester &tester) {
+	auto result =
+	    tester.Query("SELECT id,label,CAST(mood AS VARCHAR),nested.x,nested.y FROM legacy.payload ORDER BY id");
+	REQUIRE_NO_FAIL(*result);
+	REQUIRE(result->row_count() == 2);
+	REQUIRE(result->Fetch<int32_t>(0, 0) == 1);
+	REQUIRE(result->Fetch<string>(1, 0) == "first");
+	REQUIRE(result->Fetch<string>(2, 0) == "happy");
+	REQUIRE(result->Fetch<int32_t>(3, 0) == 11);
+	REQUIRE(result->Fetch<string>(4, 0) == "nested");
+	REQUIRE(result->Fetch<string>(1, 1) == "updated");
+	REQUIRE(result->IsNull(3, 1));
+	char *error = nullptr;
+	REQUIRE(duckdb_get_table_version(tester.connection, "legacy", "payload", &error) == 2);
+	REQUIRE(error == nullptr);
+	for (auto column : {"id", "label", "mood", "nested"}) {
+		REQUIRE(duckdb_get_column_version(tester.connection, "legacy", "payload", column, &error) ==
+		        (strcmp(column, "label") == 0 ? 2 : 1));
+		REQUIRE(error == nullptr);
+	}
+	CommitHLC expected;
+	expected.timestamp = 1796347952572018;
+	expected.sequence = 8;
+	RequireCommitHLC(tester.connection, expected);
+	REQUIRE(tester.Query("SELECT legacy.twice(id) FROM legacy.selected")->Fetch<int32_t>(0, 0) == 4);
+	REQUIRE(
+	    tester.Query("SELECT start_value FROM duckdb_sequences() WHERE schema_name='legacy'")->Fetch<int64_t>(0, 0) ==
+	    42);
+}
+
+TEST_CASE("Library open migrates numeric field 110 through the native storage reader", "[anybase][migration]") {
+	auto path = TestCreatePath("anybase_legacy_metadata.db");
+	WriteLegacyMetadataFixture(path);
+	// Keep another engine alive while the storage reader upgrades the legacy catalog.
+	CAPITester modern;
+	REQUIRE(modern.OpenDatabase(nullptr));
+	REQUIRE(modern.Query("SELECT sum(i) FROM range(10) t(i)")->Fetch<int64_t>(0, 0) == 45);
+	{
+		CAPITester tester;
+		duckdb_config config = nullptr;
+		REQUIRE(duckdb_create_config(&config) == DuckDBSuccess);
+		REQUIRE(duckdb_set_config(config, "enable_external_access", "false") == DuckDBSuccess);
+		REQUIRE(duckdb_open_ext(path.c_str(), &tester.database, config, nullptr) == DuckDBSuccess);
+		duckdb_destroy_config(&config);
+		REQUIRE(duckdb_connect(tester.database, &tester.connection) == DuckDBSuccess);
+		CheckLegacyMetadataFixture(tester);
+		REQUIRE_NO_FAIL(tester.Query("PRAGMA force_checkpoint; CHECKPOINT"));
+		CheckLegacyMetadataFixture(tester);
+	}
+	{
+		CAPITester tester;
+		REQUIRE(tester.OpenDatabase(path.c_str()));
+		CheckLegacyMetadataFixture(tester);
+		REQUIRE_NO_FAIL(tester.Query("INSERT INTO legacy.payload(id,label) VALUES(3,'after upgrade')"));
+		REQUIRE(tester.Query("SELECT count(*) FROM legacy.payload")->Fetch<int64_t>(0, 0) == 3);
+	}
+	REQUIRE(modern.Query("SELECT 42")->Fetch<int32_t>(0, 0) == 42);
+	DeleteDatabase(path);
+}
+
+TEST_CASE("Legacy migration respects a read-only open", "[anybase][migration]") {
+	auto path = TestCreatePath("anybase_legacy_metadata_readonly.db");
+	WriteLegacyMetadataFixture(path);
+	duckdb_config config = nullptr;
+	REQUIRE(duckdb_create_config(&config) == DuckDBSuccess);
+	REQUIRE(duckdb_set_config(config, "access_mode", "READ_ONLY") == DuckDBSuccess);
+	for (idx_t i = 0; i < 2; i++) {
+		duckdb_database database = nullptr;
+		char *error = nullptr;
+		REQUIRE(duckdb_open_ext(path.c_str(), &database, config, &error) == DuckDBError);
+		REQUIRE(database == nullptr);
+		REQUIRE(error != nullptr);
+		REQUIRE(string(error).find("read-write open") != string::npos);
+		duckdb_free(error);
+	}
+	{
+		CAPITester tester;
+		REQUIRE(tester.OpenDatabase(path.c_str()));
+		CheckLegacyMetadataFixture(tester);
+	}
+	{
+		CAPITester tester;
+		REQUIRE(duckdb_open_ext(path.c_str(), &tester.database, config, nullptr) == DuckDBSuccess);
+		REQUIRE(duckdb_connect(tester.database, &tester.connection) == DuckDBSuccess);
+		CheckLegacyMetadataFixture(tester);
+	}
+	duckdb_destroy_config(&config);
+	DeleteDatabase(path);
+}
+
+static void WriteLegacyWALFixture(const string &path) {
+	duckdb::vector<unsigned char> data(anybase_legacy_wal_fixture_size);
+	auto size = duckdb_miniz::mz_ulong(data.size());
+	REQUIRE(duckdb_miniz::mz_uncompress(data.data(), &size, anybase_legacy_wal_fixture,
+	                                    sizeof(anybase_legacy_wal_fixture)) == duckdb_miniz::MZ_OK);
+	REQUIRE(size == data.size());
+	std::ofstream output(path + ".wal", std::ios::binary);
+	output.write(reinterpret_cast<const char *>(data.data()), data.size());
+	REQUIRE(output.good());
+}
+
+TEST_CASE("Library migration recovers the legacy WAL before rewriting metadata", "[anybase][migration][wal]") {
+	auto path = TestCreatePath("anybase_legacy_metadata_wal.db");
+	WriteLegacyMetadataFixture(path);
+	WriteLegacyWALFixture(path);
+	for (idx_t i = 0; i < 2; i++) {
+		CAPITester tester;
+		REQUIRE(tester.OpenDatabase(path.c_str()));
+		REQUIRE(tester.Query("SELECT count(*) FROM legacy.payload")->Fetch<int64_t>(0, 0) == 3);
+		REQUIRE(tester.Query("SELECT label FROM legacy.payload WHERE id=2")->Fetch<string>(0, 0) == "wal update");
+		REQUIRE(tester.Query("SELECT label FROM legacy.payload WHERE id=3")->Fetch<string>(0, 0) == "wal row");
+		char *error = nullptr;
+		REQUIRE(duckdb_get_table_version(tester.connection, "legacy", "payload", &error) == 4);
+		REQUIRE(error == nullptr);
+		for (auto column : {"id", "label", "mood", "nested"}) {
+			REQUIRE(duckdb_get_column_version(tester.connection, "legacy", "payload", column, &error) ==
+			        (strcmp(column, "label") == 0 ? 4 : 2));
+			REQUIRE(error == nullptr);
+		}
+		CommitHLC expected;
+		expected.timestamp = 1796349304063618;
+		expected.sequence = 10;
+		RequireCommitHLC(tester.connection, expected);
+		REQUIRE_NO_FAIL(tester.Query("PRAGMA force_checkpoint; CHECKPOINT"));
+	}
+	DeleteDatabase(path);
+}
+
+TEST_CASE("Anybase direct queries stream without a prepared statement", "[capi][anybase_streaming_query]") {
+	CAPITester tester;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	REQUIRE_NO_FAIL(tester.Query("CREATE TABLE direct_stream AS SELECT i, 'value-' || i AS s FROM range(5000) t(i)"));
+	duckdb_result result;
+	SECTION("Direct query") {
+		REQUIRE(duckdb_query_streaming(tester.connection, "SELECT * FROM direct_stream ORDER BY i", &result) ==
+		        DuckDBSuccess);
+	}
+	SECTION("Prepared query") {
+		duckdb_prepared_statement statement;
+		REQUIRE(duckdb_prepare(tester.connection, "SELECT * FROM direct_stream ORDER BY i", &statement) ==
+		        DuckDBSuccess);
+		REQUIRE(duckdb_execute_prepared_streaming(statement, &result) == DuckDBSuccess);
+		duckdb_destroy_prepare(&statement);
+	}
+	REQUIRE(duckdb_result_is_streaming(result));
+	REQUIRE(duckdb_column_count(&result) == 2);
+	REQUIRE(string(duckdb_column_name(&result, 1)) == "s");
+	auto options = duckdb_arrow_options_with_binary_uuid(&result);
+	REQUIRE(options != nullptr);
+	duckdb_destroy_arrow_options(&options);
+	idx_t count = 0;
+	while (auto chunk = duckdb_fetch_chunk(result)) {
+		ArrowArray array;
+		auto array_ptr = reinterpret_cast<duckdb_arrow_array>(&array);
+		REQUIRE(duckdb_result_chunk_arrow_array(&result, chunk, &array_ptr) == DuckDBSuccess);
+		REQUIRE(array.length == static_cast<int64_t>(duckdb_data_chunk_get_size(chunk)));
+		auto first = count;
+		auto &data = *reinterpret_cast<DataChunk *>(chunk);
+		for (auto value : data.data[0].Values<int64_t>()) {
+			REQUIRE(value.IsValid());
+			REQUIRE(value.GetValue() == static_cast<int64_t>(count++));
+		}
+		duckdb_destroy_data_chunk(&chunk);
+		REQUIRE(static_cast<const int64_t *>(array.children[0]->buffers[1])[0] == static_cast<int64_t>(first));
+		REQUIRE(array.release != nullptr);
+		array.release(&array);
+	}
+	REQUIRE(count == 5000);
+	REQUIRE(duckdb_result_error(&result) == nullptr);
+	duckdb_destroy_result(&result);
+	REQUIRE_NO_FAIL(tester.Query("SELECT count(*) FROM direct_stream"));
+}
+
+TEST_CASE("Anybase direct streaming queries preserve transaction refusal", "[capi][anybase_streaming_query]") {
+	CAPITester tester;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	REQUIRE_NO_FAIL(tester.Query("BEGIN"));
+	duckdb_result stream;
+	REQUIRE(duckdb_query_streaming(tester.connection, "SELECT * FROM range(10000)", &stream) == DuckDBSuccess);
+	duckdb_result refused;
+	REQUIRE(duckdb_query(tester.connection, "COMMIT", &refused) == DuckDBError);
+	REQUIRE(duckdb_result_error(&refused) != nullptr);
+	duckdb_destroy_result(&refused);
+	duckdb_destroy_result(&stream);
+	REQUIRE_NO_FAIL(tester.Query("COMMIT"));
+}
+
+TEST_CASE("Anybase direct streaming queries materialize writes", "[capi][anybase_streaming_query]") {
+	CAPITester tester;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	REQUIRE(duckdb_query_streaming(tester.connection, "CREATE TABLE direct_write(i INTEGER)", nullptr) ==
+	        DuckDBSuccess);
+	duckdb_result result;
+	REQUIRE(duckdb_query_streaming(tester.connection, "INSERT INTO direct_write VALUES (1) RETURNING i", &result) ==
+	        DuckDBSuccess);
+	REQUIRE_FALSE(duckdb_result_is_streaming(result));
+	REQUIRE(duckdb_value_int32(&result, 0, 0) == 1);
+	duckdb_destroy_result(&result);
+	REQUIRE(duckdb_query_streaming(tester.connection, "INSERT INTO direct_write VALUES (2) RETURNING i", nullptr) ==
+	        DuckDBSuccess);
+	auto count = tester.Query("SELECT count(*) FROM direct_write");
+	REQUIRE(count->Fetch<int64_t>(0, 0) == 2);
+	REQUIRE(duckdb_query_streaming(tester.connection, "SELECT * FROM direct_write", nullptr) == DuckDBSuccess);
+	REQUIRE(duckdb_query_streaming(tester.connection,
+	                               "SELECT CASE WHEN i=9999 THEN error('discarded result error') ELSE i END "
+	                               "FROM range(10000) t(i)",
+	                               nullptr) == DuckDBError);
+	REQUIRE_NO_FAIL(tester.Query("SELECT 42"));
+}
+
+TEST_CASE("Anybase direct streaming queries report errors", "[capi][anybase_streaming_query]") {
+	CAPITester tester;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	const char *sql = nullptr;
+	SECTION("Missing table") {
+		sql = "SELECT * FROM missing_direct_table";
+	}
+	SECTION("Syntax error") {
+		sql = "SELECT FROM";
+	}
+	SECTION("Multiple statements") {
+		sql = "SELECT 1; SELECT 2";
+	}
+	SECTION("Unbound parameter") {
+		sql = "SELECT $1";
+	}
+	duckdb_result result;
+	REQUIRE(duckdb_query_streaming(tester.connection, sql, &result) == DuckDBError);
+	REQUIRE(duckdb_result_error(&result) != nullptr);
+	duckdb_destroy_result(&result);
+	REQUIRE_NO_FAIL(tester.Query("SELECT 42"));
+}
+
+TEST_CASE("Anybase direct streaming queries handle invalid arguments", "[capi][anybase_streaming_query]") {
+	CAPITester tester;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	duckdb_result result;
+	REQUIRE(duckdb_query_streaming(nullptr, "SELECT 1", &result) == DuckDBError);
+	duckdb_destroy_result(&result);
+	REQUIRE(duckdb_query_streaming(tester.connection, nullptr, &result) == DuckDBError);
+	duckdb_destroy_result(&result);
+}
+
+TEST_CASE("Anybase direct streaming queries surface fetch errors", "[capi][anybase_streaming_query]") {
+	CAPITester tester;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	REQUIRE_NO_FAIL(tester.Query("SET threads=1"));
+	REQUIRE_NO_FAIL(tester.Query("SET max_streaming_buffer_size='1KB'"));
+	duckdb_result result;
+	REQUIRE(duckdb_query_streaming(tester.connection,
+	                               "SELECT CASE WHEN i=10000 THEN error('late direct error') ELSE i END "
+	                               "FROM range(10001) t(i)",
+	                               &result) == DuckDBSuccess);
+	idx_t count = 0;
+	while (auto chunk = duckdb_fetch_chunk(result)) {
+		count += duckdb_data_chunk_get_size(chunk);
+		duckdb_destroy_data_chunk(&chunk);
+	}
+	REQUIRE(count > 0);
+	REQUIRE(count < 10001);
+	REQUIRE(duckdb_result_error(&result) != nullptr);
+	REQUIRE(string(duckdb_result_error(&result)).find("late direct error") != string::npos);
+	duckdb_destroy_result(&result);
+	REQUIRE_NO_FAIL(tester.Query("SELECT 42"));
+}
+
+TEST_CASE("Native metadata migration supports ATTACH", "[anybase][migration]") {
+	auto path = TestCreatePath("anybase_legacy_attach.db");
+	WriteLegacyMetadataFixture(path);
+	string options;
+	SECTION("Original storage version") {
+	}
+	SECTION("Upgrade storage version while attaching") {
+		options = " (STORAGE_VERSION 'v2.0.0')";
+	}
+	{
+		CAPITester tester;
+		REQUIRE(tester.OpenDatabase(nullptr));
+		REQUIRE_NO_FAIL(tester.Query("ATTACH '" + StringUtil::Replace(path, "'", "''") + "' AS old_data" + options));
+		REQUIRE_NO_FAIL(tester.Query("USE old_data"));
+		CheckLegacyMetadataFixture(tester);
+		REQUIRE_NO_FAIL(tester.Query("USE memory"));
+		REQUIRE_NO_FAIL(tester.Query("DETACH old_data"));
+	}
+	{
+		CAPITester tester;
+		REQUIRE(tester.OpenDatabase(path.c_str()));
+		CheckLegacyMetadataFixture(tester);
+	}
+	DeleteDatabase(path);
+}
+
+TEST_CASE("Migration markers preserve upstream extension names on checkpoint and WAL reopen",
+          "[anybase][migration][wal]") {
+	auto path = TestCreatePath("anybase_legacy_modern_metadata.db");
+	WriteLegacyMetadataFixture(path);
+	{
+		DuckDB db(path);
+		Connection con(db);
+		REQUIRE_NO_FAIL(con.Query("PRAGMA disable_checkpoint_on_shutdown"));
+		REQUIRE_NO_FAIL(con.Query("CREATE TYPE checkpoint_type AS ENUM ('red', 'green')"));
+		REQUIRE_NO_FAIL(con.Query("BEGIN"));
+		auto &type = Catalog::GetEntry<TypeCatalogEntry>(*con.context, QualifiedName(Identifier("checkpoint_type")));
+		type.extension_name = Identifier("core_functions");
+		REQUIRE_NO_FAIL(con.Query("COMMIT"));
+		REQUIRE_NO_FAIL(con.Query("FORCE CHECKPOINT"));
+		REQUIRE_NO_FAIL(con.Query("BEGIN"));
+		CreateTypeInfo info;
+		info.SetQualifiedName(QualifiedName(Identifier("wal_type")));
+		info.type = type.user_type.WithAlias("wal_type");
+		info.extension_name = Identifier("core_functions");
+		auto &catalog = type.ParentCatalog();
+		info.SetQualifiedName(QualifiedName(catalog.GetName(), Identifier("main"), Identifier("wal_type")));
+		MetaTransaction::Get(*con.context)
+		    .ModifyDatabase(catalog.GetAttached(), DatabaseModificationType::CREATE_CATALOG_ENTRY);
+		REQUIRE(catalog.CreateType(*con.context, info));
+		REQUIRE_NO_FAIL(con.Query("COMMIT"));
+	}
+	for (idx_t i = 0; i < 2; i++) {
+		DuckDB db(path);
+		Connection con(db);
+		REQUIRE_NO_FAIL(con.Query("BEGIN"));
+		for (auto name : {"checkpoint_type", "wal_type"}) {
+			auto &entry = Catalog::GetEntry<TypeCatalogEntry>(*con.context, QualifiedName(Identifier(name)));
+			REQUIRE(entry.extension_name == Identifier("core_functions"));
+		}
+		REQUIRE_NO_FAIL(con.Query("COMMIT"));
+		REQUIRE_NO_FAIL(con.Query("SELECT * FROM legacy.payload"));
+	}
+	DeleteDatabase(path);
+}
+
+TEST_CASE("An interrupted automatic migration recovers through DuckDB checkpoints", "[anybase][migration][wal]") {
+	for (auto mode : {"before_header", "after_free_list_write", "before_wal_finish"}) {
+		auto path = TestCreatePath(string("anybase_legacy_abort_") + mode + ".db");
+		WriteLegacyMetadataFixture(path);
+		{
+			duckdb_config config = nullptr;
+			REQUIRE(duckdb_create_config(&config) == DuckDBSuccess);
+			REQUIRE(duckdb_set_config(config, "debug_checkpoint_abort", mode) == DuckDBSuccess);
+			duckdb_database db = nullptr;
+			char *error = nullptr;
+			REQUIRE(duckdb_open_ext(path.c_str(), &db, config, &error) == DuckDBError);
+			REQUIRE(db == nullptr);
+			REQUIRE(error != nullptr);
+			REQUIRE(string(error).find("Checkpoint aborted") != string::npos);
+			duckdb_free(error);
+			duckdb_destroy_config(&config);
+		}
+		for (idx_t i = 0; i < 2; i++) {
+			CAPITester tester;
+			REQUIRE(tester.OpenDatabase(path.c_str()));
+			CheckLegacyMetadataFixture(tester);
+		}
+		DeleteDatabase(path);
+	}
+}
+
+TEST_CASE("Read-only WAL replay remains available after catalog migration", "[anybase][migration][wal]") {
+	auto path = TestCreatePath("anybase_modern_catalog_old_wal.db");
+	WriteLegacyMetadataFixture(path);
+	{
+		CAPITester tester;
+		REQUIRE(tester.OpenDatabase(path.c_str()));
+		CheckLegacyMetadataFixture(tester);
+	}
+	WriteLegacyWALFixture(path);
+	auto bytes = [](const string &file) {
+		std::ifstream input(file, std::ios::binary);
+		REQUIRE(input.good());
+		return string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+	};
+	auto database_before = bytes(path);
+	auto wal_before = bytes(path + ".wal");
+	{
+		CAPITester tester;
+		duckdb_config config = nullptr;
+		REQUIRE(duckdb_create_config(&config) == DuckDBSuccess);
+		REQUIRE(duckdb_set_config(config, "access_mode", "READ_ONLY") == DuckDBSuccess);
+		REQUIRE(duckdb_open_ext(path.c_str(), &tester.database, config, nullptr) == DuckDBSuccess);
+		duckdb_destroy_config(&config);
+		REQUIRE(duckdb_connect(tester.database, &tester.connection) == DuckDBSuccess);
+		REQUIRE(tester.Query("SELECT count(*) FROM legacy.payload")->Fetch<int64_t>(0, 0) == 3);
+		CommitHLC expected;
+		expected.timestamp = 1796349304063618;
+		expected.sequence = 10;
+		RequireCommitHLC(tester.connection, expected);
+	}
+	REQUIRE(bytes(path) == database_before);
+	REQUIRE(bytes(path + ".wal") == wal_before);
+	DeleteDatabase(path);
+}
+
+TEST_CASE("Unknown native metadata formats are rejected before reading payloads", "[anybase][migration]") {
+	for (auto version : {idx_t(0), idx_t(1), idx_t(3), NumericLimits<idx_t>::Maximum()}) {
+		MemoryStream stream;
+		BinarySerializer writer(stream);
+		writer.Begin();
+		writer.WriteProperty(AnybaseMetadataReader::FORMAT_FIELD_ID, "anybase_metadata_format", version);
+		writer.End();
+		stream.Rewind();
+		BinaryDeserializer reader(stream);
+		reader.Begin();
+		REQUIRE_THROWS(AnybaseMetadataReader::ReadFormat(reader));
+	}
+}
+
+TEST_CASE("A modern WAL header overrides legacy catalog metadata semantics", "[anybase][migration][wal]") {
+	auto path = TestCreatePath("anybase_legacy_catalog_modern_wal.db");
+	WriteLegacyMetadataFixture(path);
+	std::ifstream input(path, std::ios::binary);
+	string original(std::istreambuf_iterator<char>(input), {});
+	input.close();
+	{
+		DuckDB db(path);
+		Connection con(db);
+		REQUIRE_NO_FAIL(con.Query("PRAGMA disable_checkpoint_on_shutdown"));
+		REQUIRE_NO_FAIL(con.Query("BEGIN"));
+		auto catalog_name = DatabaseManager::GetDefaultDatabase(*con.context);
+		auto &catalog = Catalog::GetCatalog(*con.context, Identifier(catalog_name));
+		CreateTypeInfo info("header_override_type",
+		                    LogicalType(LogicalType::VARCHAR).WithAlias("header_override_type"));
+		info.SetQualifiedName(QualifiedName(catalog.GetName(), Identifier("main"), Identifier("header_override_type")));
+		info.extension_name = Identifier("core_functions");
+		MetaTransaction::Get(*con.context)
+		    .ModifyDatabase(catalog.GetAttached(), DatabaseModificationType::CREATE_CATALOG_ENTRY);
+		REQUIRE(catalog.CreateType(*con.context, info));
+		REQUIRE_NO_FAIL(con.Query("COMMIT"));
+	}
+	{
+		std::ofstream output(path, std::ios::binary | std::ios::trunc);
+		output.write(original.data(), original.size());
+		REQUIRE(output.good());
+	}
+	for (idx_t i = 0; i < 2; i++) {
+		DuckDB db(path);
+		Connection con(db);
+		REQUIRE_NO_FAIL(con.Query("BEGIN"));
+		auto &entry =
+		    Catalog::GetEntry<TypeCatalogEntry>(*con.context, QualifiedName(Identifier("header_override_type")));
+		REQUIRE(entry.extension_name == Identifier("core_functions"));
+		REQUIRE_NO_FAIL(con.Query("COMMIT"));
+		auto result = con.Query("SELECT count(*) FROM legacy.payload");
+		REQUIRE_NO_FAIL(*result);
+		CHECK_COLUMN(result, 0, {2});
+	}
+	DeleteDatabase(path);
 }
 //end Anybase changes

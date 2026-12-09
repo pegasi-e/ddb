@@ -607,6 +607,17 @@ void SingleFileStorageManager::LoadDatabase(QueryContext context) {
 	}
 
 	load_complete = true;
+	//begin Anybase changes
+	if (RequiresAnybaseMetadataRewrite()) {
+		CheckpointOptions migration;
+		migration.action = CheckpointAction::ALWAYS_CHECKPOINT;
+		migration.anybase_rewrite_metadata = true;
+		CreateCheckpoint(QueryContext(), migration);
+		if (RequiresAnybaseMetadataRewrite()) {
+			throw IOException("Could not checkpoint legacy Anybase metadata");
+		}
+	}
+	//end Anybase changes
 }
 
 ///////////////////////////////////////////////////////////////////////////////

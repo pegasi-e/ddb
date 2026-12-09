@@ -23,6 +23,10 @@
 #include "duckdb/storage/wal_entry.hpp"
 #include "duckdb/main/attached_database.hpp"
 
+//begin Anybase changes
+#include "duckdb/storage/anybase_metadata.hpp"
+//end Anybase changes
+
 namespace duckdb {
 
 constexpr uint64_t WAL_VERSION_NUMBER = 2;
@@ -280,7 +284,10 @@ void WriteAheadLog::WriteHeader() {
 		}
 		serializer.WriteProperty(103, "checkpoint_iteration", current_checkpoint_iteration);
 	}
-
+	//begin Anybase changes
+	serializer.WriteProperty(AnybaseMetadataReader::FORMAT_FIELD_ID, "anybase_metadata_format",
+	                         AnybaseMetadataReader::CURRENT_FORMAT);
+	//end Anybase changes
 	serializer.End();
 }
 
@@ -563,7 +570,7 @@ void WriteAheadLog::WriteAlter(CatalogEntry &entry, const AlterInfo &info) {
 //===--------------------------------------------------------------------===//
 //begin Anybase changes
 void WriteAheadLog::Flush(const CommitHLC *commit_hlc) {
-//end Anybase changes
+	//end Anybase changes
 	if (!writer) {
 		return;
 	}

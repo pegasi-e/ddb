@@ -29,6 +29,8 @@ public:
 	//! A bounded lookup-only cache. Requires exclusive ART access and no allocator mutation.
 	//! Its independent pins outlive every returned address and are released before the ART lock.
 	class LookupCache {
+		struct Entry;
+
 	public:
 		LookupCache() = default;
 		~LookupCache() {
@@ -53,6 +55,22 @@ public:
 			owner->lookup_cache = this;
 		}
 		data_ptr_t Resolve(const idx_t buffer_id, const bool dirty) {
+			return ResolveEntry(buffer_id, dirty).base;
+		}
+		SegmentHandle GetReadHandle(const IndexPointer ptr, const idx_t offset) {
+			auto &entry = ResolveEntry(ptr.GetBufferId(), false);
+			return SegmentHandle(*entry.buffer, entry.base, offset);
+		}
+
+	private:
+		struct Entry {
+			idx_t id = NumericLimits<idx_t>::Maximum();
+			BufferHandle pin;
+			data_ptr_t base = nullptr;
+			FixedSizeBuffer *buffer = nullptr;
+			bool dirty = false;
+		};
+		Entry &ResolveEntry(const idx_t buffer_id, const bool dirty) {
 			auto &entry = entries[buffer_id & (entries.size() - 1)];
 			if (entry.id != buffer_id) {
 				auto it = owner->buffers.find(buffer_id);
@@ -68,17 +86,9 @@ public:
 				entry.base = entry.pin.GetDataMutable();
 				entry.dirty = true;
 			}
-			return entry.base;
+			return entry;
 		}
 
-	private:
-		struct Entry {
-			idx_t id = NumericLimits<idx_t>::Maximum();
-			BufferHandle pin;
-			data_ptr_t base = nullptr;
-			FixedSizeBuffer *buffer = nullptr;
-			bool dirty = false;
-		};
 		FixedSizeAllocator *owner = nullptr;
 		unsafe_vector<Entry> entries;
 	};
@@ -109,6 +119,17 @@ public:
 		auto offset = ptr.GetOffset() * segment_size + bitmask_offset;
 		return SegmentHandle(buffer, offset);
 	}
+
+	//begin Anybase changes
+	//! Reuse lookup pins only for read-only access under the cache's exclusive ART lock.
+	inline SegmentHandle GetReadHandle(const IndexPointer ptr) {
+		if (lookup_cache) {
+			auto offset = ptr.GetOffset() * segment_size + bitmask_offset;
+			return lookup_cache->GetReadHandle(ptr, offset);
+		}
+		return GetHandle(ptr);
+	}
+	//end Anybase changes
 
 	//! Returns a pointer of type T to a segment. If dirty is false, then T must be a const class.
 	//! DEPRECATED. Use segment handles.

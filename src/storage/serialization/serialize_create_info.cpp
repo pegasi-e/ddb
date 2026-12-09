@@ -6,6 +6,9 @@
 #include "duckdb/common/serializer/serializer.hpp"
 #include "duckdb/common/serializer/deserializer.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
+//begin Anybase changes
+#include "duckdb/storage/anybase_metadata.hpp"
+//end Anybase changes
 #include "duckdb/parser/parsed_data/create_index_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_schema_info.hpp"
@@ -39,7 +42,8 @@ void CreateInfo::Serialize(Serializer &serializer) const {
 		serializer.WriteProperty<QualifiedName>(111, "qualified_name", qualified_name);
 	}
 	//begin Anybase changes
-	serializer.WritePropertyWithDefault<idx_t>(60000, "commit_version", commit_version, 0);
+	/* [Deleted] (idx_t) "legacy_commit_version_60000" */
+	serializer.WritePropertyWithDefault<idx_t>(61000, "commit_version", commit_version, 0);
 	//end Anybase changes
 }
 
@@ -54,10 +58,13 @@ unique_ptr<CreateInfo> CreateInfo::Deserialize(Deserializer &deserializer) {
 	auto comment = deserializer.ReadPropertyWithExplicitDefault<Value>(107, "comment", Value());
 	auto tags = deserializer.ReadPropertyWithExplicitDefault<InsertionOrderPreservingMap<string>>(108, "tags", InsertionOrderPreservingMap<string>());
 	auto dependencies = deserializer.ReadPropertyWithExplicitDefault<LogicalDependencyList>(109, "dependencies", LogicalDependencyList());
-	auto extension_name = deserializer.ReadPropertyWithDefault<Identifier>(110, "extension_name");
+	//begin Anybase changes
+	auto extension_name = AnybaseMetadataReader::ReadExtensionName(deserializer, type);
+	//end Anybase changes
 	auto qualified_name = deserializer.ReadPropertyWithExplicitDefault<QualifiedName>(111, "qualified_name", QualifiedName());
 	//begin Anybase changes
-	auto commit_version = deserializer.ReadPropertyWithExplicitDefault<idx_t>(60000, "commit_version", 0);
+	auto legacy_commit_version_60000 = deserializer.ReadPropertyWithExplicitDefault<idx_t>(60000, "legacy_commit_version_60000", AnybaseMetadataReader::LegacyCommitVersion(deserializer));
+	auto commit_version = deserializer.ReadPropertyWithExplicitDefault<idx_t>(61000, "commit_version", legacy_commit_version_60000);
 	//end Anybase changes
 	deserializer.Set<CatalogType>(type);
 	unique_ptr<CreateInfo> result;

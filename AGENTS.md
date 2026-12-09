@@ -13,7 +13,9 @@ For scripts and build files, retain the marker text inside the language's commen
 ## Decisions for the 2.0.1 port
 
 - Keep the fork's 1.5.6 workflows and actions; discard incoming 2.x workflow changes.
-- Migrate legacy Anybase files through the 1.5.6 fork before opening them with 2.0.1. Upstream owns CreateInfo field 110; Anybase table and column versions use fields 60000 and 60001 in their respective objects.
+- Automatically read legacy non-VARIANT column-version field 103, with current field 60001 taking precedence. Keep VARIANT field 103 reserved for upstream shredded data. Writers use fields 61000 and 60001 for Anybase table and column versions; read historical table field 60000 as a fallback.
+- Library open and SQL ATTACH automatically read legacy numeric CreateInfo field 110 in C++ through the normal catalog/WAL readers. Detection uses the file's original storage version and the historical schema/table serialization invariant: numeric field 110 was always emitted, while upstream schema/table GetInfo does not persist extension_name. Never guess field 110's payload type. Current checkpoints and WAL headers carry metadata-format field 61002 to identify modern field-110 semantics.
+- Migration forces a normal DuckDB checkpoint with metadata reuse disabled for that checkpoint, preserving counters, rows, and commit HLC. Read-only opens requiring migration need an initial read-write open. Keep detection, WAL recovery, and migration entirely in the C++ library; do not add embedded legacy engines, subprocesses, Python, or .NET coordination.
 - The Anybase commit API follows upstream refusal behavior when pending or streaming results remain open.
 - Use upstream's effective-update string ownership code instead of duplicating the old string-heap copy.
 - Pass `-DDUCKDB_EXPLICIT_VERSION=v2.0.1` when validating the 2.0.1 release version.

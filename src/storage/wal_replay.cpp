@@ -50,6 +50,10 @@
 #include "duckdb/main/settings.hpp"
 //end Anybase changes
 
+//begin Anybase changes
+#include "duckdb/storage/anybase_metadata.hpp"
+//end Anybase changes
+
 namespace duckdb {
 enum class WALReplayState { MAIN_WAL, CHECKPOINT_WAL };
 
@@ -65,6 +69,10 @@ public:
 	optional_ptr<DuckTableEntry> current_table;
 	MetaBlockPointer checkpoint_id;
 	idx_t wal_version = 1;
+	//begin Anybase changes
+	bool anybase_legacy_metadata = db.GetStorageManager().HasAnybaseLegacyCatalog();
+	bool anybase_unmarked_metadata = true;
+	//end Anybase changes
 	optional_idx current_position;
 	optional_idx checkpoint_position;
 	optional_idx checkpoint_end_position;
@@ -96,16 +104,27 @@ public:
 
 class WriteAheadLogDeserializer {
 public:
+	//begin Anybase changes
 	WriteAheadLogDeserializer(ReplayState &state_p, BufferedFileReader &stream_p, bool deserialize_only = false)
 	    : state(state_p), db(state.db), context(state.context), catalog(state.catalog), stream(nullptr, 0),
-	      deserializer(stream_p), deserialize_only(deserialize_only) {
+	      deserializer(stream_p), deserialize_only(deserialize_only),
+	      anybase_metadata(db.GetStorageManager(),
+	                       db.GetStorageManager().CanContainAnybaseLegacyMetadata() && state.anybase_unmarked_metadata,
+	                       state.anybase_legacy_metadata) {
 		deserializer.Set<Catalog &>(catalog);
+		deserializer.GetSerializationData().SetCustom(anybase_metadata);
 	}
 	WriteAheadLogDeserializer(ReplayState &state_p, AllocatedData data_p, idx_t size, bool deserialize_only = false)
 	    : state(state_p), db(state.db), context(state.context), catalog(state.catalog), data(std::move(data_p)),
-	      stream(data.get(), size), deserializer(stream), deserialize_only(deserialize_only) {
+	      stream(data.get(), size), deserializer(stream), deserialize_only(deserialize_only),
+	      anybase_metadata(db.GetStorageManager(),
+	                       db.GetStorageManager().CanContainAnybaseLegacyMetadata() && state.anybase_unmarked_metadata,
+	                       state.anybase_legacy_metadata) {
 		deserializer.Set<Catalog &>(catalog);
+		deserializer.GetSerializationData().SetCustom(anybase_metadata);
 	}
+
+	//end Anybase changes
 
 	//! WAL entries are read into memory in full, so the buffer is tracked by the buffer manager
 	static AllocatedData AllocateEntryBuffer(ReplayState &state_p, idx_t size) {
@@ -241,6 +260,12 @@ public:
 	bool ReplayEntry() {
 		deserializer.Begin();
 		auto wal_type = deserializer.ReadProperty<WALType>(100, "wal_type");
+		//begin Anybase changes
+		if (state.wal_version == 1 && wal_type != WALType::WAL_VERSION &&
+		    db.GetStorageManager().CanContainAnybaseLegacyMetadata() && !db.IsReadOnly()) {
+			db.GetStorageManager().MarkAnybaseLegacyMetadata();
+		}
+		//end Anybase changes
 		if (wal_type == WALType::WAL_FLUSH) {
 			//begin Anybase changes
 			Deserializer &properties = deserializer;
@@ -263,6 +288,11 @@ public:
 		} else {
 			ReplayEntry(wal_type);
 		}
+		//begin Anybase changes
+		if (wal_type != WALType::WAL_VERSION) {
+			state.anybase_legacy_metadata = anybase_metadata.legacy;
+		}
+		//end Anybase changes
 		deserializer.End();
 		return false;
 	}
@@ -363,6 +393,9 @@ private:
 	BinaryDeserializer deserializer;
 	bool deserialize_only;
 	optional_idx expected_checkpoint_id;
+	//begin Anybase changes
+	AnybaseMetadataReader anybase_metadata;
+	//end Anybase changes
 };
 
 //===--------------------------------------------------------------------===//
@@ -848,6 +881,14 @@ void WriteAheadLogDeserializer::ReplayVersion() {
 		is_set = true;
 	});
 	auto checkpoint_iteration = deserializer.ReadPropertyWithDefault<optional_idx>(103, "checkpoint_iteration");
+	//begin Anybase changes
+	if (AnybaseMetadataReader::ReadFormat(deserializer)) {
+		state.anybase_unmarked_metadata = false;
+		state.anybase_legacy_metadata = false;
+	} else if (db.GetStorageManager().CanContainAnybaseLegacyMetadata() && !db.IsReadOnly()) {
+		db.GetStorageManager().MarkAnybaseLegacyMetadata();
+	}
+	//end Anybase changes
 	if (!is_set || !checkpoint_iteration.IsValid()) {
 		return;
 	}

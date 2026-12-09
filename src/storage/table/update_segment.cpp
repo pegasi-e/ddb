@@ -22,6 +22,7 @@ static UpdateSegment::fetch_committed_range_function_t GetFetchCommittedRangeFun
 static UpdateSegment::merge_update_function_t GetMergeUpdateFunction(PhysicalType type);
 static UpdateSegment::rollback_update_function_t GetRollbackUpdateFunction(PhysicalType type);
 static UpdateSegment::statistics_update_function_t GetStatisticsUpdateFunction(PhysicalType type);
+
 static UpdateSegment::fetch_rows_function_t GetFetchRowsFunction(PhysicalType type);
 static UpdateSegment::get_effective_updates_t GetEffectiveUpdatesFunction(PhysicalType type);
 
@@ -39,6 +40,9 @@ UpdateSegment::UpdateSegment(ColumnData &column_data)
 	this->merge_update_function = GetMergeUpdateFunction(physical_type);
 	this->rollback_update_function = GetRollbackUpdateFunction(physical_type);
 	this->statistics_update_function = GetStatisticsUpdateFunction(physical_type);
+	//begin Anybase changes
+	this->merge_statistics_function = NumericStats::GetUpdateMergeFunction(physical_type);
+	//end Anybase changes
 	this->get_effective_updates = GetEffectiveUpdatesFunction(physical_type);
 }
 
@@ -464,7 +468,7 @@ static void FetchRowsValidity(const SnapshotView &view, UpdateInfo &info, const 
                               const SelectionVector &sel, idx_t fetch_offset, idx_t count, idx_t vector_offset,
                               //begin Anybase changes
                               Vector &result, idx_t result_offset, bool fetch_current_update) {
-                              //end Anybase changes
+	//end Anybase changes
 	auto &result_mask = FlatVector::ValidityMutable(result);
 	//begin Anybase changes
 	UpdateInfo::UpdatesForTransaction(
@@ -488,7 +492,7 @@ static void TemplatedFetchRows(const SnapshotView &view, UpdateInfo &info, const
                                const SelectionVector &sel, idx_t fetch_offset, idx_t count, idx_t vector_offset,
                                //begin Anybase changes
                                Vector &result, idx_t result_offset, bool fetch_current_update) {
-                               //end Anybase changes
+	//end Anybase changes
 	auto result_data = FlatVector::GetDataMutable<T>(result);
 	//begin Anybase changes
 	UpdateInfo::UpdatesForTransaction(
@@ -548,7 +552,7 @@ static UpdateSegment::fetch_rows_function_t GetFetchRowsFunction(PhysicalType ty
 void UpdateSegment::FetchRows(TransactionData transaction, const idx_t *offsets, const SelectionVector &sel,
                               //begin Anybase changes
                               idx_t fetch_count, Vector &result, idx_t result_offset, bool fetch_current_update) {
-                              //end Anybase changes
+	//end Anybase changes
 	if (fetch_count == 0 || !root) {
 		return;
 	}
@@ -579,7 +583,7 @@ void UpdateSegment::FetchRows(TransactionData transaction, const idx_t *offsets,
 			fetch_rows_function(transaction.view, UpdateInfo::Get(pin), offsets, sel, idx, vector_count, vector_offset,
 			                    //begin Anybase changes
 			                    result, result_offset, fetch_current_update);
-			                    //end Anybase changes
+			//end Anybase changes
 		}
 		idx += vector_count;
 	}
@@ -1113,17 +1117,47 @@ idx_t UpdateValidityStatistics(UpdateSegment *segment, SegmentStatistics &stats,
 	return count;
 }
 
+//begin Anybase changes
 template <class T>
 idx_t TemplatedUpdateNumericStatistics(UpdateSegment *segment, SegmentStatistics &stats, UnifiedVectorFormat &update,
                                        idx_t count, SelectionVector &sel) {
 	auto update_data = update.GetData<T>(update);
+	auto &mask = update.validity;
+	StatsWriter<T> writer;
+	if (mask.CannotHaveNull()) {
+		for (idx_t i = 0; i < count; i++) {
+			writer.Update(update_data[update.sel->get_index(i)]);
+		}
+		sel.Initialize(nullptr);
+		writer.Merge(stats.statistics);
+		return count;
+	}
+	idx_t not_null_count = 0;
+	sel.Initialize(STANDARD_VECTOR_SIZE);
+	for (idx_t i = 0; i < count; i++) {
+		auto idx = update.sel->get_index(i);
+		if (mask.RowIsValid(idx)) {
+			sel.set_index(not_null_count++, i);
+			writer.Update(update_data[idx]);
+		} else {
+			writer.SetHasNull();
+		}
+	}
+	writer.Merge(stats.statistics);
+	return not_null_count;
+}
+// Intervals retain the upstream accumulator; StatsWriter does not provide interval limits.
+template <>
+idx_t TemplatedUpdateNumericStatistics<interval_t>(UpdateSegment *segment, SegmentStatistics &stats,
+                                                   UnifiedVectorFormat &update, idx_t count, SelectionVector &sel) {
+	auto update_data = update.GetData<interval_t>(update);
 	auto &mask = update.validity;
 
 	if (mask.CannotHaveNull()) {
 		stats.statistics.SetHasNoNullFast();
 		for (idx_t i = 0; i < count; i++) {
 			auto idx = update.sel->get_index(i);
-			stats.statistics.UpdateNumericStats<T>(update_data[idx]);
+			stats.statistics.UpdateNumericStats<interval_t>(update_data[idx]);
 		}
 		sel.Initialize(nullptr);
 		return count;
@@ -1135,7 +1169,7 @@ idx_t TemplatedUpdateNumericStatistics(UpdateSegment *segment, SegmentStatistics
 			if (mask.RowIsValid(idx)) {
 				stats.statistics.SetHasNoNullFast();
 				sel.set_index(not_null_count++, i);
-				stats.statistics.UpdateNumericStats<T>(update_data[idx]);
+				stats.statistics.UpdateNumericStats<interval_t>(update_data[idx]);
 			} else {
 				stats.statistics.SetHasNullFast();
 			}
@@ -1143,6 +1177,8 @@ idx_t TemplatedUpdateNumericStatistics(UpdateSegment *segment, SegmentStatistics
 		return not_null_count;
 	}
 }
+
+//end Anybase changes
 
 idx_t UpdateStringStatistics(UpdateSegment *segment, SegmentStatistics &stats, UnifiedVectorFormat &update, idx_t count,
                              SelectionVector &sel) {
@@ -1465,9 +1501,9 @@ void UpdateSegment::Update(TransactionData transaction, DuckTableEntry &table_en
 		update_p.ToUnifiedFormat(update_format);
 	}
 
-//begin Anybase changes
+	//begin Anybase changes
 
-//end Anybase changes
+	//end Anybase changes
 	InitializeUpdateInfo(vector_index);
 
 	D_ASSERT(idx_t(first_id) >= row_group_start);
@@ -1483,8 +1519,13 @@ void UpdateSegment::Update(TransactionData transaction, DuckTableEntry &table_en
 		                  UnsafeNumericCast<row_t>(vector_offset), node_ref);
 
 		ReallocateRootInfoIfNeeded(UpdateInfo::Get(root_pin), count, vector_index);
-		root_pointer = root->info[vector_index];
-		root_pin = root_pointer.Pin();
+		//begin Anybase changes
+		auto &new_root_pointer = root->info[vector_index];
+		if (root_pointer.entry != new_root_pointer.entry || root_pointer.position != new_root_pointer.position) {
+			root_pointer = new_root_pointer;
+			root_pin = root_pointer.Pin();
+		}
+		//end Anybase changes
 		auto &base_info = UpdateInfo::Get(root_pin);
 
 		// there are no conflicts - continue with the update
@@ -1587,7 +1628,9 @@ void UpdateSegment::Update(TransactionData transaction, DuckTableEntry &table_en
 
 void UpdateSegment::MergeStatistics(const SegmentStatistics &update_stats) {
 	lock_guard<mutex> stats_guard(stats_lock);
-	stats.statistics.Merge(update_stats.statistics);
+	//begin Anybase changes
+	merge_statistics_function(stats.statistics, update_stats.statistics);
+	//end Anybase changes
 }
 
 bool UpdateSegment::HasUpdates() const {

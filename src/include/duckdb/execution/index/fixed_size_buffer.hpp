@@ -130,6 +130,14 @@ private:
 };
 
 class SegmentHandle {
+	//begin Anybase changes
+	friend class FixedSizeAllocator;
+	//! The allocator cache pins these bytes; retain the normal segment reader lifetime.
+	SegmentHandle(FixedSizeBuffer &buffer, data_ptr_t pinned_ptr, const idx_t offset)
+	    : buffer_ptr(buffer), ptr(pinned_ptr + offset) {
+		buffer_ptr->readers++;
+	}
+	//end Anybase changes
 public:
 	SegmentHandle() = delete;
 	SegmentHandle(FixedSizeBuffer &buffer_p, const idx_t offset);

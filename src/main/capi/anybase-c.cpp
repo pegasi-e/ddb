@@ -12,6 +12,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "duckdb/transaction/duck_transaction_manager.hpp"
+#include "duckdb/main/query_result_stream.hpp"
 
 using duckdb::Appender;
 using duckdb::AppenderWrapper;
@@ -23,6 +24,27 @@ using duckdb::Connection;
 using duckdb::DataChunk;
 using duckdb::ErrorData;
 using duckdb::LogicalType;
+
+duckdb_state duckdb_query_streaming(duckdb_connection connection, const char *query, duckdb_result *out_result) {
+	if (out_result) {
+		memset(out_result, 0, sizeof(duckdb_result));
+	}
+	if (!connection || !query) {
+		return DuckDBError;
+	}
+	auto &conn = *reinterpret_cast<Connection *>(connection);
+	try {
+		auto result = conn.Submit(query);
+		if (!out_result || result->HasError() || !duckdb::StreamsByDefault(result->GetStatementType(), *result)) {
+			result->Complete();
+			return duckdb::DuckDBTranslateResult(std::move(result), out_result);
+		}
+		return duckdb::DuckDBTranslateStreamResult(duckdb::make_uniq<duckdb::QueryResultStream<>>(std::move(result)),
+		                                           out_result);
+	} catch (...) {
+		return DuckDBError;
+	}
+}
 
 uint64_t duckdb_get_hlc_timestamp() {
 	return duckdb::TimestampManager::GetHLCTimestamp();
@@ -147,14 +169,14 @@ duckdb_state duckdb_result_to_arrow(duckdb_result *result, duckdb_arrow_array *o
 }
 
 duckdb_arrow_options duckdb_arrow_options_with_binary_uuid(duckdb_result *result) {
-	if (!result) {
+	if (!result || !result->internal_data) {
 		return nullptr;
 	}
 	auto &result_data = *(reinterpret_cast<duckdb::DuckDBResultData *>(result->internal_data));
-	if (!result_data.result) {
+	if (!result_data.result && !result_data.stream) {
 		return nullptr;
 	}
-	auto options = result_data.result->client_properties;
+	auto options = result_data.GetClientProperties();
 	options.uuid_as_binary_array = true;
 	auto arrow_options_wrapper = new duckdb::CClientArrowOptionsWrapper(options);
 	return reinterpret_cast<duckdb_arrow_options>(arrow_options_wrapper);
@@ -173,12 +195,12 @@ duckdb_state duckdb_result_chunk_arrow_array(duckdb_result *result, duckdb_data_
 	auto dchunk = reinterpret_cast<duckdb::DataChunk *>(chunk);
 	auto &result_data = *(reinterpret_cast<duckdb::DuckDBResultData *>(result->internal_data));
 
-	if (!result_data.result) {
+	if (!result_data.result && !result_data.stream) {
 		return DuckDBError;
 	}
 
 	std::unordered_map<idx_t, const duckdb::shared_ptr<duckdb::ArrowTypeExtensionData>> extension_type_cast;
-	auto options = result_data.result->client_properties;
+	auto options = result_data.GetClientProperties();
 	// We have to clone this because ToArrowArray moves the options causing the original to be zeroed out
 	auto properties = duckdb::ClientProperties(options);
 	properties.uuid_as_binary_array = true;

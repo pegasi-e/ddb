@@ -45,7 +45,7 @@ public:
 	void FetchRows(TransactionData transaction, const idx_t *offsets, const SelectionVector &sel, idx_t count,
 	               //begin Anybase changes
 	               Vector &result, idx_t result_offset, bool fetch_current_update = true);
-	               //end Anybase changes
+	//end Anybase changes
 
 	void RollbackUpdate(UpdateInfo &info);
 	void CleanupUpdateInternal(const StorageLockKey &lock, UpdateInfo &info);
@@ -88,10 +88,13 @@ public:
 	                                      //begin Anybase changes
 	                                      idx_t vector_offset, Vector &result, idx_t result_offset,
 	                                      bool fetch_current_update);
-	                                      //end Anybase changes
+	//end Anybase changes
 	typedef void (*rollback_update_function_t)(UpdateInfo &base_info, UpdateInfo &rollback_info);
 	typedef idx_t (*statistics_update_function_t)(UpdateSegment *segment, SegmentStatistics &stats,
 	                                              UnifiedVectorFormat &update, idx_t count, SelectionVector &sel);
+	//begin Anybase changes
+	typedef void (*merge_statistics_function_t)(BaseStatistics &target, const BaseStatistics &source);
+	//end Anybase changes
 	typedef idx_t (*get_effective_updates_t)(UnifiedVectorFormat &update_format, row_t *ids, idx_t count,
 	                                         SelectionVector &sel, Vector &base_data, idx_t id_offset);
 
@@ -104,6 +107,9 @@ private:
 	fetch_rows_function_t fetch_rows_function;
 	rollback_update_function_t rollback_update_function;
 	statistics_update_function_t statistics_update_function;
+	//begin Anybase changes
+	merge_statistics_function_t merge_statistics_function;
+	//end Anybase changes
 	get_effective_updates_t get_effective_updates;
 
 private:
@@ -112,11 +118,11 @@ private:
 	void InitializeUpdateInfo(UpdateInfo &info, row_t *ids, const SelectionVector &sel, idx_t count, idx_t vector_index,
 	                          idx_t vector_offset);
 	void ReallocateRootInfoIfNeeded(UpdateInfo &current_info, idx_t update_count, idx_t vector_index);
-//begin Anybase changes
+	//begin Anybase changes
 
 public:
 	void FetchAndApplyUpdate(UpdateInfo &info, Vector &result);
-//end Anybase changes
+	//end Anybase changes
 };
 
 struct UpdateNode {

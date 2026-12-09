@@ -1,4 +1,20 @@
 //begin Anybase changes
+/*!
+Executes one SQL statement without preparing it, optionally returning a streaming result.
+SELECT statements stream under the same rules as duckdb_execute_prepared_streaming; other statements materialize.
+Fetch a stream with duckdb_fetch_chunk until it returns NULL. Destroying an unfinished stream aborts its statement.
+Outstanding streams cause other commands on the connection to refuse execution.
+Always call duckdb_destroy_result on a non-NULL out_result, including after an error.
+With a NULL out_result the statement runs to completion without returning a stream.
+
+* @param connection The connection to execute on.
+* @param query A single SQL statement without unbound parameters.
+* @param out_result The result, or NULL to discard it after completion.
+* @return DuckDBSuccess on success or DuckDBError on failure.
+*/
+DUCKDB_C_API duckdb_state duckdb_query_streaming(duckdb_connection connection, const char *query,
+                                                 duckdb_result *out_result);
+
 //===--------------------------------------------------------------------===//
 // Anybase API functions
 //===--------------------------------------------------------------------===//

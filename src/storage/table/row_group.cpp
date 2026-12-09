@@ -1618,6 +1618,11 @@ vector<MetaBlockPointer> RowGroup::GetExtraMetadataBlockPointers() const {
 }
 
 bool RowGroup::CanReuseMetadata(RowGroupWriter &writer) const {
+	//begin Anybase changes
+	if (writer.GetCheckpointOptions().anybase_rewrite_metadata) {
+		return false;
+	}
+	//end Anybase changes
 	if (!Settings::Get<ExperimentalMetadataReuseSetting>(writer.GetDatabase())) {
 		// disabled by configuration
 		return false;

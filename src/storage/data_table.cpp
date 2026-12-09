@@ -1870,6 +1870,16 @@ static void CreateUpdateChunk(ClientContext &context, DataChunk &chunk, TableCat
 	update_chunk.SetCardinality(chunk);
 }
 
+static bool CanSliceNumericUpdates(const DataChunk &chunk, const vector<PhysicalIndex> &set_columns) {
+	for (auto &column : set_columns) {
+		auto &vector = chunk.data[column.index];
+		if (!TypeIsNumeric(vector.GetType().InternalType()) || vector.GetVectorType() != VectorType::FLAT_VECTOR) {
+			return false;
+		}
+	}
+	return true;
+}
+
 struct MergerUpdateState {
 	unique_ptr<TableUpdateState> table_state;
 	DataChunk update_chunk;
@@ -1912,19 +1922,32 @@ static idx_t PerformOrderedUpdate(DuckTableEntry &table, ClientContext &context,
 	DataChunk data_chunk;
 	data_chunk.InitializeEmpty(conflict_chunk.GetTypes());
 	idx_t updated_tuples = 0;
+	const bool slice_numeric = GLOBAL && CanSliceNumericUpdates(conflict_chunk, set_columns);
+	if (slice_numeric) {
+		state.update_chunk.InitializeEmpty(set_types);
+	}
 	auto standard_chunk_count = (idx_t)ceil((double)conflict_chunk.size() / STANDARD_VECTOR_SIZE);
 	for (idx_t i = 0; i < standard_chunk_count; i++) {
 		auto chunk_size = std::min<idx_t>(conflict_chunk.size() - updated_tuples, STANDARD_VECTOR_SIZE);
 		auto offset = i * STANDARD_VECTOR_SIZE;
-		data_chunk.Reference(conflict_chunk);
-		data_chunk.Slice(offset, chunk_size);
+		if (slice_numeric) {
+			// Flat numeric range views retain their source buffers through the synchronous update.
+			for (idx_t c = 0; c < set_columns.size(); c++) {
+				state.update_chunk.data[c].Slice(conflict_chunk.data[set_columns[c].index], offset,
+				                                 offset + chunk_size);
+			}
+			state.update_chunk.SetCardinality(chunk_size);
+		} else {
+			data_chunk.Reference(conflict_chunk);
+			data_chunk.Slice(offset, chunk_size);
+		}
 
 		Vector group_row_ids(row_ids.GetType());
 		group_row_ids.Reference(row_ids);
 		group_row_ids.Slice(row_ids, offset, offset + chunk_size);
 
 		updated_tuples += PerformOnConflictAction<GLOBAL>(context, data_chunk, table, group_row_ids, set_columns,
-		                                                  bound_constraints, set_types, state);
+		                                                  bound_constraints, set_types, state, slice_numeric);
 	}
 
 	return updated_tuples;
@@ -2108,7 +2131,14 @@ static idx_t HandleInsertConflicts(DuckTableEntry &table, ClientContext &context
 	// Filter out everything but the conflicting rows
 	conflict_chunk.InitializeEmpty(insert_chunk.GetTypes());
 	conflict_chunk.Reference(insert_chunk);
-	conflict_chunk.Slice(conflict_selection, conflict_count);
+	bool identity_selection =
+	    GLOBAL && conflict_count == insert_chunk.size() && CanSliceNumericUpdates(insert_chunk, set_columns);
+	for (idx_t i = 0; identity_selection && i < conflict_count; i++) {
+		identity_selection = conflict_selection.get_index(i) == i;
+	}
+	if (!identity_selection) {
+		conflict_chunk.Slice(conflict_selection, conflict_count);
+	}
 	conflict_chunk.SetCardinality(conflict_count);
 
 	// Start CDC changes

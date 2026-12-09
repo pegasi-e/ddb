@@ -825,6 +825,9 @@ void SingleFileBlockManager::ChecksumAndWrite(QueryContext context, FileBuffer &
 }
 
 void SingleFileBlockManager::Initialize(const DatabaseHeader &header, const optional_idx block_alloc_size) {
+	//begin Anybase changes
+	db.GetStorageManager().SetAnybaseMetadataSourceVersion(header.storage_compatibility);
+	//end Anybase changes
 	try {
 		Storage::VerifyBlockAllocSize(header.block_alloc_size);
 	} catch (const InvalidInputException &) {

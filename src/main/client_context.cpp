@@ -1702,6 +1702,15 @@ void ClientContext::Merge(TableDescription &description, ColumnDataCollection &c
 			}
 		}
 
+		bool identity_schema = collection.Types() == table_types;
+		for (idx_t i = 0; identity_schema && i < table_types.size(); i++) {
+			identity_schema = column_index_map[PhysicalIndex(i)] == i;
+		}
+		if (identity_schema) {
+			storage.Merge(table_entry, *this, collection, bound_constraints, conflict_target, set_columns);
+			return;
+		}
+
 		ExpressionExecutor default_executor(*this, defaults);
 		ColumnDataCollection reordered_collection(collection.GetAllocator(), table_types);
 		for (auto &c : collection.Chunks()) {

@@ -110,6 +110,80 @@ void NumericStats::Merge(BaseStatistics &stats, const BaseStatistics &other) {
 	}
 }
 
+//begin Anybase changes
+template <class T>
+void NumericStats::MergeUpdateStatistics(BaseStatistics &target, const BaseStatistics &source) {
+	D_ASSERT(target.GetType() == source.GetType());
+	// Untyped NULL uses integer physical storage but carries base statistics.
+	if (target.GetType().id() == LogicalTypeId::SQLNULL) {
+		target.Merge(source);
+		return;
+	}
+	auto &dest = GetDataUnsafe(target);
+	auto input = GetDataUnsafe(source);
+	if (!dest.has_min || !dest.has_max || !input.has_min || !input.has_max) {
+		target.Merge(source);
+		return;
+	}
+	target.has_null = target.has_null || source.has_null;
+	target.has_no_null = target.has_no_null || source.has_no_null;
+	auto &min = dest.min.GetReferenceUnsafe<T>();
+	auto &max = dest.max.GetReferenceUnsafe<T>();
+	auto source_min = input.min.GetReferenceUnsafe<T>();
+	auto source_max = input.max.GetReferenceUnsafe<T>();
+	// Match Merge's empty-range and signed-zero behavior without constructing Values.
+	if (GreaterThan::Operation(min, max)) {
+		dest = input;
+		return;
+	}
+	if (LessThan::Operation(source_min, min)) {
+		min = source_min;
+	}
+	if (GreaterThan::Operation(source_max, max)) {
+		max = source_max;
+	}
+}
+
+static void MergeGenericUpdateStatistics(BaseStatistics &target, const BaseStatistics &source) {
+	target.Merge(source);
+}
+
+NumericStats::UpdateMergeFunction NumericStats::GetUpdateMergeFunction(PhysicalType type) {
+	switch (type) {
+	case PhysicalType::BOOL:
+		return MergeUpdateStatistics<bool>;
+	case PhysicalType::INT8:
+		return MergeUpdateStatistics<int8_t>;
+	case PhysicalType::INT16:
+		return MergeUpdateStatistics<int16_t>;
+	case PhysicalType::INT32:
+		return MergeUpdateStatistics<int32_t>;
+	case PhysicalType::INT64:
+		return MergeUpdateStatistics<int64_t>;
+	case PhysicalType::INT128:
+		return MergeUpdateStatistics<hugeint_t>;
+	case PhysicalType::UINT8:
+		return MergeUpdateStatistics<uint8_t>;
+	case PhysicalType::UINT16:
+		return MergeUpdateStatistics<uint16_t>;
+	case PhysicalType::UINT32:
+		return MergeUpdateStatistics<uint32_t>;
+	case PhysicalType::UINT64:
+		return MergeUpdateStatistics<uint64_t>;
+	case PhysicalType::UINT128:
+		return MergeUpdateStatistics<uhugeint_t>;
+	case PhysicalType::FLOAT:
+		return MergeUpdateStatistics<float>;
+	case PhysicalType::DOUBLE:
+		return MergeUpdateStatistics<double>;
+	case PhysicalType::INTERVAL:
+		return MergeUpdateStatistics<interval_t>;
+	default:
+		return MergeGenericUpdateStatistics;
+	}
+}
+//end Anybase changes
+
 struct GetNumericValueUnion {
 	template <class T>
 	static T Operation(const NumericValueUnion &v);

@@ -1042,3 +1042,43 @@ TEST_CASE("Preparing an extracted dynamic PIVOT in the C API", "[capi][expanding
 	REQUIRE(statement_type == DUCKDB_STATEMENT_TYPE_MULTI);
 	RequirePivotRows(*result);
 }
+
+//begin Anybase changes
+TEST_CASE("Prepared table streams rebind after data and schema changes", "[capi][prepared_stream_rebind]") {
+	CAPITester tester;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	REQUIRE(tester.Query("CREATE TABLE stream_rebind AS SELECT i::BIGINT AS i FROM range(5000) t(i)"));
+	duckdb_prepared_statement statement = nullptr;
+	REQUIRE(duckdb_prepare(tester.connection, "SELECT * FROM stream_rebind WHERE i >= 10000 ORDER BY i", &statement) ==
+	        DuckDBSuccess);
+	auto read = [&](idx_t expected_columns, idx_t expected_rows) {
+		duckdb_result result;
+		REQUIRE(duckdb_execute_prepared_streaming(statement, &result) == DuckDBSuccess);
+		REQUIRE(duckdb_result_is_streaming(result));
+		REQUIRE(duckdb_column_count(&result) == expected_columns);
+		idx_t rows = 0;
+		while (auto chunk = duckdb_fetch_chunk(result)) {
+			auto values = static_cast<int64_t *>(duckdb_vector_get_data(duckdb_data_chunk_get_vector(chunk, 0)));
+			for (idx_t i = 0; i < duckdb_data_chunk_get_size(chunk); i++) {
+				REQUIRE(values[i] == int64_t(10000 + rows + i));
+			}
+			rows += duckdb_data_chunk_get_size(chunk);
+			duckdb_destroy_data_chunk(&chunk);
+		}
+		REQUIRE(duckdb_result_error(&result) == nullptr);
+		REQUIRE(rows == expected_rows);
+		duckdb_destroy_result(&result);
+	};
+	read(1, 0);
+	REQUIRE(tester.Query("INSERT INTO stream_rebind SELECT i FROM range(10000, 15000) t(i)"));
+	read(1, 5000);
+	REQUIRE(tester.Query("BEGIN"));
+	REQUIRE(tester.Query("DELETE FROM stream_rebind WHERE i >= 10000"));
+	read(1, 0);
+	REQUIRE(tester.Query("ROLLBACK"));
+	read(1, 5000);
+	REQUIRE(tester.Query("ALTER TABLE stream_rebind ADD COLUMN j INTEGER DEFAULT 7"));
+	read(2, 5000);
+	duckdb_destroy_prepare(&statement);
+}
+//end Anybase changes

@@ -26,6 +26,10 @@ public:
 
 public:
 	vector<const_reference<PhysicalOperator>> GetChildren() const override;
+	//begin Anybase changes
+	//! Report the executed plan's sources, so an order-preserving result can be collected in parallel.
+	vector<const_reference<PhysicalOperator>> GetSources() const override;
+	//end Anybase changes
 
 public:
 	void BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) override;

@@ -36,6 +36,10 @@ struct NumericStatsData {
 };
 
 struct NumericStats {
+	//begin Anybase changes
+	using UpdateMergeFunction = void (*)(BaseStatistics &target, const BaseStatistics &source);
+	static UpdateMergeFunction GetUpdateMergeFunction(PhysicalType type);
+	//end Anybase changes
 	//! Unknown statistics - i.e. "has_min" is false, "has_max" is false
 	DUCKDB_API static BaseStatistics CreateUnknown(LogicalType type);
 	//! Empty statistics - min and max are initialized to the domain's maximum and minimum
@@ -122,6 +126,10 @@ struct NumericStats {
 	static T GetMaxUnsafe(const BaseStatistics &stats);
 
 private:
+	//begin Anybase changes
+	template <class T>
+	static void MergeUpdateStatistics(BaseStatistics &target, const BaseStatistics &source);
+	//end Anybase changes
 	static NumericStatsData &GetDataUnsafe(BaseStatistics &stats);
 	static const NumericStatsData &GetDataUnsafe(const BaseStatistics &stats);
 	static Value MinOrNull(const BaseStatistics &stats);

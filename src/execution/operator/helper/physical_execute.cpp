@@ -14,6 +14,12 @@ vector<const_reference<PhysicalOperator>> PhysicalExecute::GetChildren() const {
 	return {plan};
 }
 
+//begin Anybase changes
+vector<const_reference<PhysicalOperator>> PhysicalExecute::GetSources() const {
+	return plan.GetSources();
+}
+//end Anybase changes
+
 void PhysicalExecute::BuildPipelines(Pipeline &current, MetaPipeline &meta_pipeline) {
 	// EXECUTE statement: build pipeline on child
 	meta_pipeline.Build(plan);

@@ -21,6 +21,9 @@ struct CheckpointOptions {
 	      type(CheckpointType::FULL_CHECKPOINT), visibility_bound(VisibilityBound::IncludingUncommitted()) {
 	}
 
+	//begin Anybase changes
+	bool anybase_rewrite_metadata = false;
+	//end Anybase changes
 	CheckpointWALAction wal_action;
 	CheckpointAction action;
 	CheckpointType type;

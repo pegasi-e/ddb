@@ -589,6 +589,15 @@ unique_ptr<LogicalOperator> Optimizer::Optimize(unique_ptr<LogicalOperator> plan
 		if (!prepared->properties.read_databases.empty() && ContainsDataSource(*plan)) {
 			prepared->properties.always_require_rebind = true;
 		}
+		//begin Anybase changes
+		auto optimizer_extensions = OptimizerExtension::Iterate(context);
+		if (prepared->properties.always_require_rebind && optimizer_extensions.begin() == optimizer_extensions.end()) {
+			// Execution rebinds this statement; do not optimize a plan that will never run.
+			CTEFilterPusher::ClearDependencies(*plan);
+			plan->children.clear();
+			return std::move(plan);
+		}
+		//end Anybase changes
 	}
 
 	for (auto &pre_optimizer_extension : OptimizerExtension::Iterate(context)) {

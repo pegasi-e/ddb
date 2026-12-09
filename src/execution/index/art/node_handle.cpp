@@ -26,8 +26,10 @@ NodeHandle &NodeHandle::operator=(NodeHandle &&other) noexcept {
 	return *this;
 }
 
+//begin Anybase changes
 ConstNodeHandle::ConstNodeHandle(const ART &art, const NodePtr node)
-    : handle(NodePtr::GetAllocator(art, node.GetType()).GetHandle(node)), type(node.GetType()) {
+    : handle(NodePtr::GetAllocator(art, node.GetType()).GetReadHandle(node)), type(node.GetType()) {
 }
+//end Anybase changes
 
 } // namespace duckdb
