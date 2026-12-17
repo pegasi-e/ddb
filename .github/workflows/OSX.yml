@@ -102,7 +102,7 @@ jobs:
   xcode-release:
     # Builds binaries for osx_arm64 and osx_amd64
     name: OSX Release
-    runs-on: macos-15-intel
+    runs-on: macos-15
     env:
       EXTENSION_CONFIGS: '${GITHUB_WORKSPACE}/.github/config/bundled_extensions.cmake'
       DUCKDB_CAPABILITIES: 'httplib loadable_extensions'
