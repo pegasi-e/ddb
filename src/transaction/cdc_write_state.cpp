@@ -19,6 +19,9 @@
 #include "duckdb/main/config.hpp"
 #include "duckdb/common/types/selection_vector.hpp"
 
+#include <algorithm>
+#include <bitset>
+
 namespace duckdb {
 
 void ChangeDataCapture::EmitChange(const cdc_event_type type, const char *transaction_id, const char *commit_hlc,
@@ -32,7 +35,7 @@ void ChangeDataCapture::EmitChange(const cdc_event_type type, const char *transa
 }
 
 CDCWriteState::CDCWriteState(DuckTransaction &transaction_p)
-    : transaction(transaction_p), update_table_version(0), last_update_info() {
+    : transaction(transaction_p) {
 }
 
 void CDCWriteState::EmitDelete(DeleteInfo &info) {
@@ -156,166 +159,112 @@ void CDCWriteState::EmitInsert(AppendInfo &info) {
 	});
 }
 
-bool CDCWriteState::CanApplyUpdate(UpdateInfo &info) {
-	if (!current_update_chunk || !previous_update_chunk) {
-		return false;
-	}
-
-	if (info.N != last_update_info.N || info.vector_index != last_update_info.vector_index ||
-	    info.row_group_start != last_update_info.row_group_start || info.table != last_update_info.table) {
-		return false;
-	}
-
-	const auto tuples = info.GetTuples();
-	const auto last_tuples = last_update_info.cdc_tuples;
-	for (sel_t i = 0; i < info.N; i++) {
-		if (tuples[i] != last_tuples[i]) {
-			return false;
-		}
-	}
-
-	return true;
-}
-
-void CDCWriteState::EmitUpdate(UpdateInfo &info) {
+void CDCWriteState::QueueUpdate(UpdateInfo &info, const UndoBufferPointer &entry) {
 	auto table = &info.table->GetStorage();
-
-	auto table_types = table->GetTypes();
-	auto &column_definitions = table->Columns();
-	std::vector<idx_t> column_ids;
-	vector<string> column_names;
-	vector<uint64_t> column_versions;
-	vector<LogicalType> update_types;
-	vector<StorageIndex> column_indexes;
-	auto did_add_target = false;
-
-	if (transaction.HasInvolvedColumns(table->GetTableName().GetIdentifierName())) {
-		column_ids = transaction.GetInvolvedColumns(table->GetTableName().GetIdentifierName());
-	}
-
-	for (idx_t i = 0; i < column_ids.size(); i++) {
-		auto column_index = column_ids[i];
-		column_names.push_back(column_definitions[column_index].GetName().GetIdentifierName());
-		column_versions.push_back(table->GetColumnVersion(column_index));
-		update_types.emplace_back(table_types[column_index]);
-		column_indexes.push_back(StorageIndex(column_index));
-		if (column_index == info.column_index) {
-			did_add_target = true;
-		}
-	}
-
-	if (!did_add_target) {
-		column_names.push_back(column_definitions[info.column_index].GetName().GetIdentifierName());
-		column_versions.push_back(table->GetColumnVersion(info.column_index));
-		update_types.emplace_back(table_types[info.column_index]);
-		column_indexes.push_back(StorageIndex(info.column_index));
-	}
-
-	auto update_offset = info.column_index;
-	for (idx_t i = 0; i < column_indexes.size(); i++) {
-		if (column_indexes[i].GetPrimaryIndex() == info.column_index) {
-			update_offset = i;
-			break;
-		}
-	}
-
-	if (CanApplyUpdate(info)) {
-		info.segment->FetchAndApplyUpdate(info, previous_update_chunk->data[update_offset]);
-	} else {
+	if (update_table != table || update_row_group_start != info.row_group_start ||
+	    update_vector_index != info.vector_index) {
 		Flush();
-
-		update_column_names.clear();
-		this->column_versions.clear();
-		this->column_indexes.clear();
-
-		last_update_info.cdc_tuples = info.GetTuples();
-		last_update_info.vector_index = info.vector_index;
-		last_update_info.row_group_start = info.row_group_start;
-		last_update_info.N = info.N;
-		last_update_info.table = info.table;
-		update_table_version = table->GetVersion();
-		this->column_indexes = column_indexes;
-		this->column_versions = column_versions;
-		this->update_column_names = column_names;
-
-		auto ptr = transaction.context.lock();
-
-		if (!current_update_chunk || !previous_update_chunk) {
-			current_update_chunk = make_uniq<DataChunk>();
-			previous_update_chunk = make_uniq<DataChunk>();
-			current_update_chunk->Initialize(*ptr, update_types, STANDARD_VECTOR_SIZE);
-			previous_update_chunk->Initialize(*ptr, update_types, STANDARD_VECTOR_SIZE);
-		} else {
-			current_update_chunk->Reset();
-			previous_update_chunk->Reset();
-		}
-
-		table->ScanTableSegment(transaction, info.row_group_start + info.vector_index * STANDARD_VECTOR_SIZE,
-		                        STANDARD_VECTOR_SIZE, column_indexes, update_types, [&](DataChunk &chunk) {
-			                        current_update_chunk->Append(chunk);
-			                        previous_update_chunk->Append(chunk);
-
-			                        info.segment->FetchAndApplyUpdate(info, previous_update_chunk->data[update_offset]);
-		                        });
+		update_table = table;
+		update_row_group_start = info.row_group_start;
+		update_vector_index = info.vector_index;
 	}
+	pending_updates.push_back(entry);
 }
 
 void CDCWriteState::Flush() {
-	if (current_update_chunk && previous_update_chunk) {
-		SelectionVector sel(last_update_info.cdc_tuples, last_update_info.N);
-		auto &config = DBConfig::GetConfig(last_update_info.table->GetStorage().db.GetDatabase());
-
-		auto ptr = transaction.context.lock();
-
-		auto current_chunk = make_uniq<DataChunk>();
-		auto previous_chunk = make_uniq<DataChunk>();
-		current_chunk->Initialize(*ptr, current_update_chunk->GetTypes(), current_update_chunk->size());
-		previous_chunk->Initialize(*ptr, previous_update_chunk->GetTypes(), previous_update_chunk->size());
-
-		// We can't reference the chunks here because their life cycle extends beyond the life cycle of this class
-		current_chunk->Append(*current_update_chunk);
-		previous_chunk->Append(*previous_update_chunk);
-
-		if (current_chunk->size() > last_update_info.N) {
-			current_chunk->Slice(sel, last_update_info.N);
-			previous_chunk->Slice(sel, last_update_info.N);
-		}
-
-		current_chunk->Flatten();
-		previous_chunk->Flatten();
-
-		vector<const char *> column_names_cstrings;
-		auto updated_columns = update_column_names;
-		for (const auto &column_name : updated_columns) {
-			column_names_cstrings.push_back(strdup(column_name.c_str()));
-		}
-
-		std::ostringstream oss;
-		oss << transaction.meta_startTime.value << ":" << transaction.meta_sequenceNumber;
-		const auto t_id = strdup(oss.str().c_str());
-
-		std::ostringstream hlc_oss;
-		hlc_oss << transaction.commit_hlc.timestamp << ":" << transaction.commit_hlc.sequence;
-		const auto c_hlc = strdup(hlc_oss.str().c_str());
-
-		config.change_data_capture.EmitChange(
-		    DUCKDB_CDC_EVENT_UPDATE, t_id, c_hlc, column_names_cstrings.size(), update_table_version, nullptr,
-		    last_update_info.table->GetStorage().GetTableName().c_str(), column_names_cstrings.data(),
-		    this->column_versions.data(), reinterpret_cast<duckdb_data_chunk>(current_chunk.release()),
-		    reinterpret_cast<duckdb_data_chunk>(previous_chunk.release()));
-
-		if (!column_names_cstrings.empty()) {
-			for (idx_t i = 0; i < column_names_cstrings.size(); i++) {
-				free((void *)column_names_cstrings[i]);
-			}
-		}
-
-		free(t_id);
-		free(c_hlc);
+	if (pending_updates.empty()) {
+		return;
 	}
+
+	auto &table = *update_table;
+	const auto table_name = table.GetTableName().GetIdentifierName();
+	auto &column_definitions = table.Columns();
+	auto table_types = table.GetTypes();
+	vector<idx_t> column_ids;
+	if (transaction.HasInvolvedColumns(table_name)) {
+		column_ids = transaction.GetInvolvedColumns(table_name);
+	}
+
+	// Undo entries carry per-column selections. Retain the union of their physical tuple offsets.
+	std::bitset<STANDARD_VECTOR_SIZE> updated_tuples;
+	vector<UndoBufferReference> pinned_updates;
+	vector<idx_t> update_offsets;
+	pinned_updates.reserve(pending_updates.size());
+	update_offsets.reserve(pending_updates.size());
+	for (const auto &entry : pending_updates) {
+		pinned_updates.push_back(entry.Pin());
+		auto &info = UpdateInfo::Get(pinned_updates.back());
+		auto target = std::find(column_ids.begin(), column_ids.end(), info.column_index);
+		update_offsets.push_back(static_cast<idx_t>(target - column_ids.begin()));
+		if (target == column_ids.end()) {
+			column_ids.push_back(info.column_index);
+		}
+		const auto tuples = info.GetTuples();
+		for (idx_t i = 0; i < info.N; i++) {
+			updated_tuples.set(tuples[i]);
+		}
+	}
+
+	vector<string> column_names;
+	vector<uint64_t> column_versions;
+	vector<StorageIndex> column_indexes;
+	vector<LogicalType> types;
+	for (const auto column : column_ids) {
+		column_names.push_back(column_definitions[column].GetName().GetIdentifierName());
+		column_versions.push_back(table.GetColumnVersion(column));
+		column_indexes.emplace_back(column);
+		types.push_back(table_types[column]);
+	}
+
+	vector<const char *> callback_columns;
+	for (const auto &name : column_names) {
+		callback_columns.push_back(name.c_str());
+	}
+
+	SelectionVector selection(STANDARD_VECTOR_SIZE);
+	idx_t count = 0;
+	idx_t scan_count = 0;
+	for (idx_t i = 0; i < STANDARD_VECTOR_SIZE; i++) {
+		if (updated_tuples.test(i)) {
+			selection.set_index(count++, i);
+			scan_count = i + 1;
+		}
+	}
+
+	auto context = transaction.context.lock();
+	auto &config = DBConfig::GetConfig(table.db.GetDatabase());
+	const auto transaction_id =
+	    to_string(transaction.meta_startTime.value) + ":" + to_string(transaction.meta_sequenceNumber);
+	const auto commit_hlc = to_string(transaction.commit_hlc.timestamp) + ":" + to_string(transaction.commit_hlc.sequence);
+	const auto row_start = update_row_group_start + update_vector_index * STANDARD_VECTOR_SIZE;
+	table.ScanTableSegment(transaction, row_start, scan_count, column_indexes, types, [&](DataChunk &chunk) {
+		DataChunk before;
+		before.Initialize(*context, types, chunk.size());
+		before.Append(chunk);
+		// Undo the changes against the committed image before selecting rows for the callback.
+		for (idx_t i = pinned_updates.size(); i > 0; i--) {
+			auto &info = UpdateInfo::Get(pinned_updates[i - 1]);
+			info.segment->FetchAndApplyUpdate(info, before.data[update_offsets[i - 1]]);
+		}
+
+		// The callback owns both images, including any strings borrowed from the scan or undo entries.
+		auto current = make_uniq<DataChunk>();
+		auto previous = make_uniq<DataChunk>();
+		current->Initialize(*context, types, count);
+		previous->Initialize(*context, types, count);
+		current->Append(chunk, selection, count);
+		previous->Append(before, selection, count);
+		config.change_data_capture.EmitChange(
+		    DUCKDB_CDC_EVENT_UPDATE, transaction_id.c_str(), commit_hlc.c_str(), column_names.size(), table.GetVersion(),
+		    nullptr, table_name.c_str(), callback_columns.data(), column_versions.data(),
+		    reinterpret_cast<duckdb_data_chunk>(current.release()), reinterpret_cast<duckdb_data_chunk>(previous.release()));
+	});
+
+	pending_updates.clear();
+	update_table = nullptr;
 }
 
-void CDCWriteState::EmitEntry(UndoFlags type, data_ptr_t data) {
+void CDCWriteState::EmitEntry(UndoFlags type, data_ptr_t data, const UndoBufferPointer &entry) {
 	if (type != UndoFlags::UPDATE_TUPLE) {
 		Flush(); // Flush existing updates if they exist
 	}
@@ -345,7 +294,7 @@ void CDCWriteState::EmitEntry(UndoFlags type, data_ptr_t data) {
 		// update:
 		auto info = reinterpret_cast<UpdateInfo *>(data);
 		if (!info->segment->column_data.GetTableInfo().IsTemporary()) {
-			EmitUpdate(*info);
+			QueueUpdate(*info, entry);
 		}
 		break;
 	}

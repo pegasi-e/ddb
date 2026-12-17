@@ -227,7 +227,8 @@ void UndoBuffer::PublishCdCEvent() {
 				state.EmitTransactionEntry(DUCKDB_CDC_EVENT_BEGIN_TRANSACTION);
 			}
 
-			state.EmitEntry(type, data);
+			const auto entry_offset = static_cast<idx_t>(data - iterator_state.handle.Ptr());
+			state.EmitEntry(type, data, UndoBufferPointer(*iterator_state.current, entry_offset));
 		}
 	});
 	state.Flush();
