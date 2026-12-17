@@ -62,6 +62,101 @@ void CaptureCommitHLCCDC(cdc_event_type type, const char *transaction_id, const 
 }
 } // namespace
 
+namespace {
+struct CDCUpdateRow {
+	int32_t mrid;
+	int32_t previous_a;
+	int32_t previous_b;
+	int32_t current_a;
+	int32_t current_b;
+};
+
+duckdb::vector<CDCUpdateRow> captured_update_rows;
+
+void CaptureCDCUpdateRows(cdc_event_type type, const char *, const char *, idx_t column_count, idx_t, idx_t *,
+                          const char *, const char **column_names, idx_t *, duckdb_data_chunk current,
+                          duckdb_data_chunk previous) {
+	if (type == DUCKDB_CDC_EVENT_UPDATE) {
+		auto column = [&](duckdb_data_chunk chunk, const string &name) {
+			for (idx_t i = 0; i < column_count; i++) {
+				if (name == column_names[i]) {
+					return static_cast<const int32_t *>(duckdb_vector_get_data(duckdb_data_chunk_get_vector(chunk, i)));
+				}
+			}
+			return static_cast<const int32_t *>(nullptr);
+		};
+		const auto mrids = column(current, "mrid");
+		const auto previous_a = column(previous, "a");
+		const auto previous_b = column(previous, "b");
+		const auto current_a = column(current, "a");
+		const auto current_b = column(current, "b");
+		if (mrids && previous_a && previous_b && current_a && current_b) {
+			for (idx_t i = 0; i < duckdb_data_chunk_get_size(current); i++) {
+				captured_update_rows.push_back({mrids[i], previous_a[i], previous_b[i], current_a[i], current_b[i]});
+			}
+		}
+	}
+	if (current) {
+		duckdb_destroy_data_chunk(&current);
+	}
+	if (previous) {
+		duckdb_destroy_data_chunk(&previous);
+	}
+}
+} // namespace
+
+TEST_CASE("CDC coalesces UPDATE rows with different per-column selections", "[capi][anybase_cdc]") {
+	bool same_size = false;
+	SECTION("One column has an unchanged row") {
+	}
+	SECTION("Both columns have the same count and different changed rows") {
+		same_size = true;
+	}
+
+	CAPITester tester;
+	REQUIRE(tester.OpenDatabase(nullptr));
+	REQUIRE_NO_FAIL(tester.Query("SET threads = 1"));
+	REQUIRE_NO_FAIL(tester.Query("CREATE TABLE analog (mrid INTEGER PRIMARY KEY, a INTEGER, b INTEGER)"));
+	const auto vector_size = duckdb_vector_size();
+	const idx_t first_vector_rows = 690;
+	const idx_t input_rows = 20000;
+	const auto stored_rows = input_rows + vector_size - first_vector_rows;
+	REQUIRE_NO_FAIL(tester.Query("INSERT INTO analog SELECT i, 0, 0 FROM range(" + to_string(stored_rows) + ") t(i)"));
+
+	captured_update_rows.clear();
+	duckdb_set_cdc_callback(tester.database, CaptureCDCUpdateRows);
+	REQUIRE(duckdb_begin_transaction(tester.connection, 12345, 59, nullptr) == DuckDBSuccess);
+	duckdb_appender merger;
+	REQUIRE(duckdb_merger_create(tester.connection, nullptr, "analog", &merger) == DuckDBSuccess);
+	for (idx_t i = 0; i < stored_rows; i++) {
+		if (i >= first_vector_rows && i < vector_size) {
+			continue;
+		}
+		REQUIRE(duckdb_append_int32(merger, static_cast<int32_t>(i)) == DuckDBSuccess);
+		REQUIRE(duckdb_append_int32(merger, same_size && i == 408 ? 0 : 1) == DuckDBSuccess);
+		REQUIRE(duckdb_append_int32(merger, i == 407 ? 0 : 2) == DuckDBSuccess);
+		REQUIRE(duckdb_appender_end_row(merger) == DuckDBSuccess);
+	}
+	REQUIRE(duckdb_appender_destroy(&merger) == DuckDBSuccess);
+	REQUIRE_NO_FAIL(tester.Query("COMMIT"));
+	duckdb_set_cdc_callback(tester.database, nullptr);
+
+	REQUIRE(captured_update_rows.size() == input_rows);
+	duckdb::vector<bool> seen(stored_rows, false);
+	for (const auto &row : captured_update_rows) {
+		REQUIRE(row.mrid >= 0);
+		auto mrid = static_cast<idx_t>(row.mrid);
+		REQUIRE(mrid < stored_rows);
+		REQUIRE((mrid < first_vector_rows || mrid >= vector_size));
+		REQUIRE_FALSE(seen[mrid]);
+		seen[mrid] = true;
+		REQUIRE(row.previous_a == 0);
+		REQUIRE(row.previous_b == 0);
+		REQUIRE(row.current_a == (same_size && mrid == 408 ? 0 : 1));
+		REQUIRE(row.current_b == (mrid == 407 ? 0 : 2));
+	}
+}
+
 TEST_CASE("CDC events carry the transaction ID and commit HLC", "[capi][commit_hlc][anybase_cdc]") {
 	bool persistent = false;
 	SECTION("In-memory database") {
